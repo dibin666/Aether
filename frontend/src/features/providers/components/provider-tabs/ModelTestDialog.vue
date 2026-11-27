@@ -429,6 +429,15 @@
         </div>
 
         <div
+          v-if="!result.success && resultErrorSummary"
+          class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-xs text-destructive space-y-1"
+        >
+          <div class="whitespace-pre-wrap break-words font-mono select-text">
+            {{ resultErrorSummary }}
+          </div>
+        </div>
+
+        <div
           v-if="showCandidateDiagnostics"
           class="flex flex-wrap gap-1.5"
         >
@@ -616,7 +625,7 @@
                 </div>
                 <div
                   v-else
-                  class="line-clamp-2 break-all"
+                  class="max-h-28 overflow-y-auto whitespace-pre-wrap break-words"
                   :title="attemptDetail(attempt)"
                 >
                   {{ attemptDetail(attempt) }}
@@ -652,6 +661,13 @@
             <span>{{ selectedInspectionAttempt.key_name || maskKey(selectedInspectionAttempt.key_id) }}</span>
             <span>·</span>
             <span>{{ formatApiFormat(selectedInspectionAttempt.endpoint_api_format) }}</span>
+          </div>
+
+          <div
+            v-if="selectedInspectionAttempt.status === 'failed' && attemptDetail(selectedInspectionAttempt) !== '-'"
+            class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive whitespace-pre-wrap break-words font-mono select-text"
+          >
+            {{ attemptDetail(selectedInspectionAttempt) }}
           </div>
 
           <Card>
@@ -1004,17 +1020,35 @@ const inspectionExpandDepth = ref(0)
 const inspectionCopiedStates = ref<Record<string, boolean>>({})
 const activeImagePreview = ref<ModelTestImagePreview | null>(null)
 
+const resultErrorSummary = computed(() => {
+  if (!props.result || props.result.success) return ''
+  const failedAttempt = [...resultAttempts.value].reverse().find(attempt => attempt.status === 'failed')
+  if (failedAttempt) {
+    const detail = attemptDetail(failedAttempt)
+    if (detail && detail !== '-') return detail
+  }
+  if (typeof props.result.error === 'string' && props.result.error.trim()) {
+    return formatModelTestDiagnostic(props.result.error)
+  }
+  return ''
+})
+
 watch(() => props.result, () => {
   showAllAttempts.value = false
   inspectionExpandDepth.value = 0
   inspectionCopiedStates.value = {}
   const defaultAttempt = resultImageAttempt.value
     ?? resultAttempts.value.find(attempt => attempt.status === 'success')
+    ?? resultAttempts.value.find(attempt => attempt.status === 'failed' && hasDebugData(attempt))
+    ?? resultAttempts.value.find(attempt => attempt.status === 'failed')
     ?? inspectableAttempts.value[0]
     ?? resultAttempts.value[0]
     ?? null
   selectedInspectionKey.value = defaultAttempt ? inspectionKey(defaultAttempt) : null
-  inspectionTab.value = defaultAttempt && attemptImagePreviews(defaultAttempt).length > 0
+  inspectionTab.value = defaultAttempt && (
+    attemptImagePreviews(defaultAttempt).length > 0
+    || (defaultAttempt.status === 'failed' && defaultAttempt.response_body != null)
+  )
     ? 'response-body'
     : 'request-body'
 })
@@ -1265,7 +1299,12 @@ function openImagePreview(preview: ModelTestImagePreview) {
 
 function selectInspectionAttempt(attempt: TestAttemptDetail) {
   selectedInspectionKey.value = inspectionKey(attempt)
-  inspectionTab.value = attemptImagePreviews(attempt).length > 0 ? 'response-body' : 'request-body'
+  inspectionTab.value = (
+    attemptImagePreviews(attempt).length > 0
+    || (attempt.status === 'failed' && attempt.response_body != null)
+  )
+    ? 'response-body'
+    : 'request-body'
 }
 
 function copyInspectionContent(tabName: typeof detailTabs[number]['name']) {

@@ -237,15 +237,64 @@ export function traceCandidateDetail(candidate: CandidateRecord): string {
   return ''
 }
 
+function extractErrorMessageFromResponseBody(body: unknown): string | null {
+  if (!body) return null
+  if (typeof body === 'string') {
+    const trimmed = body.trim()
+    return trimmed || null
+  }
+  if (Array.isArray(body)) {
+    for (const item of body) {
+      const nested = extractErrorMessageFromResponseBody(item)
+      if (nested) return nested
+    }
+    return null
+  }
+  if (typeof body !== 'object') return null
+
+  const record = body as Record<string, unknown>
+  const nestedError = record.error
+  if (typeof nestedError === 'string' && nestedError.trim()) {
+    return nestedError.trim()
+  }
+  if (nestedError && typeof nestedError === 'object' && !Array.isArray(nestedError)) {
+    const errObj = nestedError as Record<string, unknown>
+    for (const key of ['message', 'detail', 'error_description']) {
+      if (typeof errObj[key] === 'string' && errObj[key].trim()) {
+        return errObj[key].trim()
+      }
+    }
+  }
+  for (const key of ['detail', 'message', 'error_description', 'raw_text']) {
+    if (typeof record[key] === 'string' && record[key].trim()) {
+      return record[key].trim()
+    }
+  }
+  return null
+}
+
 export function attemptDetail(attempt: TestAttemptDetail): string {
   if (attempt.status === 'cancelled') return t('ui.testCanceled')
   if (attempt.status === 'unused') return t('ui.notRequestedAfterSuccess')
   if (attempt.skip_reason) return formatModelTestDiagnostic(attempt.skip_reason)
-  if (attempt.error_message) {
-    const base = formatModelTestDiagnostic(attempt.error_message)
+  const bodyError = attempt.status === 'failed'
+    ? extractErrorMessageFromResponseBody(attempt.response_body)
+    : null
+  if (attempt.error_message || bodyError) {
+    const rawBase = attempt.error_message ? formatModelTestDiagnostic(attempt.error_message) : ''
+    let base = rawBase
+    if (bodyError && (!base || /^HTTP \d{3}$/i.test(base))) {
+      base = base ? `${base}: ${bodyError}` : bodyError
+    }
+    const loweredBase = base.toLowerCase()
     const extras = [attempt.error_type, attempt.error_code]
       .map(value => value?.trim())
-      .filter((value, index, list): value is string => Boolean(value) && list.indexOf(value) === index)
+      .filter((value, index, list): value is string => (
+        typeof value === 'string'
+        && value.length > 0
+        && list.indexOf(value) === index
+        && !loweredBase.includes(value.toLowerCase())
+      ))
     return extras.length > 0 ? `${base} (${extras.join(' / ')})` : base
   }
   if (attempt.status === 'success') {

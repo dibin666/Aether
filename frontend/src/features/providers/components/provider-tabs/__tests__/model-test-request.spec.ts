@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
+import type { TestAttemptDetail } from '@/api/endpoints/providers'
+import { attemptDetail } from '../model-test-display'
 import {
   buildDefaultModelTestRequestBody,
   buildExactModelMappingTestRequest,
@@ -927,5 +929,46 @@ describe('extractModelTestResponsePreview', () => {
       [{ api_formats: ['legacy'], auth_type: 'service_account', is_active: true }],
       'vertex_ai',
     )).toBe(true)
+  })
+
+  it('formats detailed upstream errors and falls back to structured or raw response bodies', () => {
+    const baseAttempt: TestAttemptDetail = {
+      candidate_index: 0,
+      endpoint_api_format: 'openai:chat',
+      endpoint_base_url: 'https://api.example.test/v1',
+      key_name: 'primary',
+      key_id: 'key-1',
+      auth_type: 'api_key',
+      effective_model: 'gpt-999',
+      status: 'failed',
+      skip_reason: null,
+      error_message: 'HTTP 404: The model `gpt-999` does not exist',
+      error_type: 'invalid_request_error',
+      error_code: 'model_not_found',
+      status_code: 404,
+      latency_ms: 42,
+      request_url: 'https://api.example.test/v1/chat/completions',
+      request_headers: {},
+      request_body: {},
+      response_headers: {},
+      response_body: null,
+    }
+    expect(attemptDetail(baseAttempt)).toBe(
+      'HTTP 404: The model `gpt-999` does not exist (invalid_request_error / model_not_found)',
+    )
+    expect(attemptDetail({
+      ...baseAttempt,
+      error_message: 'HTTP 400',
+      error_type: null,
+      error_code: null,
+      response_body: [{ error: { message: 'API key not valid. Please pass a valid API key.' } }],
+    })).toBe('HTTP 400: API key not valid. Please pass a valid API key.')
+    expect(attemptDetail({
+      ...baseAttempt,
+      error_message: null,
+      error_type: null,
+      error_code: null,
+      response_body: { raw_text: '502 Bad Gateway from Cloudflare' },
+    })).toBe('502 Bad Gateway from Cloudflare')
   })
 })

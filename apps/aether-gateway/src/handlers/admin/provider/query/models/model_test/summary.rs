@@ -54,15 +54,37 @@ pub(super) fn provider_query_test_attempt_payload(
     })
 }
 
+const MAX_PROVIDER_QUERY_ERROR_MESSAGE_CHARS: usize = 1_200;
+
 pub(super) fn provider_query_error_projection(
     execution: &ProviderQueryExecutionOutcome,
 ) -> Option<String> {
-    execution.error_message.as_ref().map(|_| {
-        execution
-            .status_code
-            .map(|status| format!("HTTP {status}"))
-            .unwrap_or_else(|| "Provider request failed".to_string())
-    })
+    let raw_error = execution.error_message.as_deref().map(str::trim);
+    let sensitive_values = provider_query_execution_sensitive_values_with_response(execution);
+    let redacted = raw_error
+        .filter(|value| !value.is_empty())
+        .map(|value| redacted_provider_query_text(value, &sensitive_values))
+        .map(|value| {
+            truncate_provider_query_error_text(&value, MAX_PROVIDER_QUERY_ERROR_MESSAGE_CHARS)
+        })
+        .filter(|value| !value.is_empty());
+
+    match (execution.status_code, redacted) {
+        (Some(status), Some(detail)) => {
+            let http_prefix = format!("HTTP {status}");
+            if detail.starts_with(&http_prefix) || detail.contains(&format!("HTTP {status} ")) {
+                Some(detail)
+            } else {
+                Some(format!("{http_prefix}: {detail}"))
+            }
+        }
+        (Some(status), None) if execution.error_message.is_some() => Some(format!("HTTP {status}")),
+        (None, Some(detail)) => Some(detail),
+        (None, None) if execution.error_message.is_some() => {
+            Some("Provider request failed".to_string())
+        }
+        _ => None,
+    }
 }
 
 fn provider_query_safe_error_identifier(
@@ -73,16 +95,7 @@ fn provider_query_safe_error_identifier(
         return None;
     }
     let response_body = execution.response_body.as_ref()?;
-    let mut sensitive_values = BTreeSet::new();
-    provider_query_collect_sensitive_url_values(&execution.request_url, &mut sensitive_values);
-    for value in execution.request_headers.values() {
-        provider_query_insert_sensitive_value(&mut sensitive_values, value);
-    }
-    for value in execution.response_headers.values() {
-        provider_query_insert_sensitive_value(&mut sensitive_values, value);
-    }
-    provider_query_collect_sensitive_field_values(&execution.request_body, &mut sensitive_values);
-    provider_query_collect_sensitive_field_values(response_body, &mut sensitive_values);
+    let sensitive_values = provider_query_execution_sensitive_values_with_response(execution);
 
     for pointer in pointers {
         let Some(value) = response_body.pointer(pointer) else {
@@ -109,12 +122,22 @@ fn provider_query_safe_error_identifier(
 fn provider_query_safe_error_code(execution: &ProviderQueryExecutionOutcome) -> Option<String> {
     provider_query_safe_error_identifier(
         execution,
-        &["/error/code", "/code", "/error_code", "/error/status"],
+        &[
+            "/error/code",
+            "/0/error/code",
+            "/code",
+            "/error_code",
+            "/error/status",
+            "/0/error/status",
+        ],
     )
 }
 
 fn provider_query_safe_error_type(execution: &ProviderQueryExecutionOutcome) -> Option<String> {
-    provider_query_safe_error_identifier(execution, &["/error/type", "/type", "/error_type"])
+    provider_query_safe_error_identifier(
+        execution,
+        &["/error/type", "/0/error/status", "/type", "/error_type"],
+    )
 }
 
 fn provider_query_error_category(
@@ -302,14 +325,7 @@ pub(super) fn provider_query_success_response_body(
 pub(super) fn provider_query_test_response_body(
     execution: &ProviderQueryExecutionOutcome,
 ) -> Option<Value> {
-    if execution.status != "success"
-        && !execution
-            .status_code
-            .is_some_and(|code| (200..300).contains(&code))
-    {
-        return None;
-    }
-    let sensitive_values = provider_query_execution_sensitive_values(execution);
+    let sensitive_values = provider_query_execution_sensitive_values_with_response(execution);
     execution
         .response_body
         .as_ref()
@@ -347,13 +363,343 @@ fn redacted_provider_query_value_with_sensitive_values(
                 })
                 .collect::<Vec<_>>(),
         ),
-        Value::String(value)
-            if provider_query_string_contains_sensitive_material(value, sensitive_values) =>
-        {
-            Value::String("[REDACTED]".to_string())
+        Value::String(value) => {
+            Value::String(redacted_provider_query_text(value, sensitive_values))
         }
         other => other.clone(),
     }
+}
+
+fn provider_query_execution_sensitive_values_with_response(
+    execution: &ProviderQueryExecutionOutcome,
+) -> BTreeSet<String> {
+    let mut sensitive_values = provider_query_execution_sensitive_values(execution);
+    for (key, value) in &execution.response_headers {
+        if provider_query_field_is_sensitive(key) {
+            provider_query_insert_sensitive_value(&mut sensitive_values, value);
+        }
+    }
+    if let Some(response_body) = execution.response_body.as_ref() {
+        provider_query_collect_sensitive_field_values(response_body, &mut sensitive_values);
+    }
+    sensitive_values
+}
+
+fn truncate_provider_query_error_text(value: &str, max_chars: usize) -> String {
+    let trimmed = value.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let truncated: String = trimmed.chars().take(max_chars).collect();
+    format!("{}...(truncated)", truncated.trim_end())
+}
+
+fn redacted_provider_query_text(value: &str, sensitive_values: &BTreeSet<String>) -> String {
+    if value.trim().is_empty() {
+        return value.to_string();
+    }
+    let mut text = redact_provider_query_urls_in_text(value);
+
+    let mut ordered_secrets = sensitive_values
+        .iter()
+        .filter(|secret| !secret.is_empty())
+        .collect::<Vec<_>>();
+    ordered_secrets.sort_by(|left, right| right.len().cmp(&left.len()));
+    for secret in ordered_secrets {
+        if text == *secret {
+            return "[REDACTED]".to_string();
+        }
+        if secret.len() >= 8 && text.contains(secret.as_str()) {
+            text = text.replace(secret.as_str(), "[REDACTED]");
+        }
+    }
+
+    text = redact_provider_query_secret_assignments(&text);
+    text = redact_provider_query_credential_schemes(&text);
+    text = redact_provider_query_known_token_prefixes(&text);
+    text
+}
+
+fn redact_provider_query_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let next_match = ["https://", "http://", "wss://", "ws://"]
+            .iter()
+            .filter_map(|scheme| rest.find(scheme).map(|offset| cursor + offset))
+            .min();
+        let Some(start) = next_match else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&text[cursor..start]);
+        let tail = &text[start..];
+        let raw_end = tail
+            .find(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',')
+            })
+            .unwrap_or(tail.len());
+        let mut url_slice = &tail[..raw_end];
+        let mut suffix_len = 0;
+        while url_slice.ends_with(['.', ';']) {
+            url_slice = &url_slice[..url_slice.len() - 1];
+            suffix_len += 1;
+        }
+        if let Ok(parsed) = url::Url::parse(url_slice) {
+            if !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+            {
+                let safe = admin_secret_safe_url(Some(url_slice));
+                out.push_str(safe.as_str().unwrap_or("[REDACTED]"));
+            } else {
+                out.push_str(url_slice);
+            }
+        } else {
+            out.push_str(url_slice);
+        }
+        let consumed = raw_end - suffix_len;
+        cursor = start + consumed;
+    }
+    out
+}
+
+fn redact_provider_query_secret_assignments(text: &str) -> String {
+    const MARKERS: [&str; 19] = [
+        "proxy-authorization",
+        "authorization",
+        "x-goog-api-key",
+        "x-api-key",
+        "api_key",
+        "api-key",
+        "api key",
+        "apikey",
+        "access_token",
+        "access token",
+        "refresh_token",
+        "refresh token",
+        "id_token",
+        "id token",
+        "client_secret",
+        "client secret",
+        "password",
+        "passwd",
+        "secret",
+    ];
+    let mut current = text.to_string();
+    for marker in MARKERS {
+        current = redact_single_secret_assignment_marker(&current, marker);
+    }
+    current
+}
+
+fn redact_single_secret_assignment_marker(text: &str, marker: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains(marker) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let Some(rel_idx) = lower[cursor..].find(marker) else {
+            out.push_str(&text[cursor..]);
+            break;
+        };
+        let idx = cursor + rel_idx;
+        let before_is_boundary =
+            idx == 0 || !text.as_bytes()[idx.saturating_sub(1)].is_ascii_alphanumeric();
+        let after_marker = idx + marker.len();
+        if !before_is_boundary {
+            out.push_str(&text[cursor..after_marker]);
+            cursor = after_marker;
+            continue;
+        }
+        let mut sep_pos = after_marker;
+        while sep_pos < text.len() {
+            let ch = text[sep_pos..].chars().next().unwrap_or('\0');
+            if ch.is_whitespace() || matches!(ch, '"' | '\'') {
+                sep_pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let Some(sep_ch) = text[sep_pos..]
+            .chars()
+            .next()
+            .filter(|ch| matches!(ch, ':' | '='))
+        else {
+            out.push_str(&text[cursor..after_marker]);
+            cursor = after_marker;
+            continue;
+        };
+        let mut val_start = sep_pos + sep_ch.len_utf8();
+        while val_start < text.len() {
+            let ch = text[val_start..].chars().next().unwrap_or('\0');
+            if ch.is_whitespace() || matches!(ch, '"' | '\'') {
+                val_start += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if val_start >= text.len() {
+            out.push_str(&text[cursor..val_start]);
+            cursor = val_start;
+            break;
+        }
+        let val_lower = &lower[val_start..];
+        if val_lower.starts_with("null")
+            || val_lower.starts_with("none")
+            || val_lower.starts_with("[redacted]")
+        {
+            out.push_str(&text[cursor..val_start]);
+            cursor = val_start;
+            continue;
+        }
+        let mut val_end = val_start
+            + text[val_start..]
+                .find(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | '}' | ']' | ')')
+                })
+                .unwrap_or(text.len() - val_start);
+        let first_token_lower = &lower[val_start..val_end];
+        if matches!(first_token_lower, "bearer" | "basic" | "token") && val_end < text.len() {
+            let mut next_start = val_end;
+            while next_start < text.len() {
+                let ch = text[next_start..].chars().next().unwrap_or('\0');
+                if ch == ' ' || ch == '\t' {
+                    next_start += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if next_start > val_end && next_start < text.len() {
+                let next_end = next_start
+                    + text[next_start..]
+                        .find(|ch: char| {
+                            ch.is_whitespace()
+                                || matches!(ch, '"' | '\'' | ',' | ';' | '}' | ']' | ')')
+                        })
+                        .unwrap_or(text.len() - next_start);
+                if next_end > next_start {
+                    val_end = next_end;
+                }
+            }
+        }
+        out.push_str(&text[cursor..val_start]);
+        out.push_str("[REDACTED]");
+        cursor = val_end;
+    }
+    out
+}
+
+fn redact_provider_query_credential_schemes(text: &str) -> String {
+    let mut current = text.to_string();
+    for scheme in ["bearer", "basic"] {
+        let lower = current.to_ascii_lowercase();
+        if !lower.contains(scheme) {
+            continue;
+        }
+        let mut out = String::with_capacity(current.len());
+        let mut cursor = 0;
+        while cursor < current.len() {
+            let Some(rel_idx) = lower[cursor..].find(scheme) else {
+                out.push_str(&current[cursor..]);
+                break;
+            };
+            let idx = cursor + rel_idx;
+            let before_is_boundary =
+                idx == 0 || !current.as_bytes()[idx.saturating_sub(1)].is_ascii_alphanumeric();
+            let after_scheme = idx + scheme.len();
+            if !before_is_boundary || after_scheme >= current.len() {
+                out.push_str(&current[cursor..after_scheme]);
+                cursor = after_scheme;
+                continue;
+            }
+            let mut tok_start = after_scheme;
+            let mut saw_sep = false;
+            while tok_start < current.len() {
+                let ch = current[tok_start..].chars().next().unwrap_or('\0');
+                if ch.is_whitespace() || matches!(ch, ':' | '=') {
+                    saw_sep = true;
+                    tok_start += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if !saw_sep || tok_start >= current.len() {
+                out.push_str(&current[cursor..after_scheme]);
+                cursor = after_scheme;
+                continue;
+            }
+            let tok_end = tok_start
+                + current[tok_start..]
+                    .find(|ch: char| {
+                        ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | '}' | ']' | ')')
+                    })
+                    .unwrap_or(current.len() - tok_start);
+            let token = &current[tok_start..tok_end];
+            if token.len() >= 6 && !token.eq_ignore_ascii_case("[redacted]") {
+                out.push_str(&current[cursor..tok_start]);
+                out.push_str("[REDACTED]");
+                cursor = tok_end;
+            } else {
+                out.push_str(&current[cursor..tok_end]);
+                cursor = tok_end;
+            }
+        }
+        current = out;
+    }
+    current
+}
+
+fn redact_provider_query_known_token_prefixes(text: &str) -> String {
+    const PREFIXES: [&str; 7] = [
+        "github_pat_",
+        "sk-",
+        "sk_",
+        "ghp_",
+        "xoxb-",
+        "xoxp-",
+        "aiza",
+    ];
+    let mut current = text.to_string();
+    for prefix in PREFIXES {
+        let lower = current.to_ascii_lowercase();
+        if !lower.contains(prefix) {
+            continue;
+        }
+        let mut out = String::with_capacity(current.len());
+        let mut cursor = 0;
+        while cursor < current.len() {
+            let Some(rel_idx) = lower[cursor..].find(prefix) else {
+                out.push_str(&current[cursor..]);
+                break;
+            };
+            let idx = cursor + rel_idx;
+            let tok_end = idx
+                + current[idx..]
+                    .find(|ch: char| {
+                        ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | '}' | ']' | ')')
+                    })
+                    .unwrap_or(current.len() - idx);
+            let mut clean_end = tok_end;
+            while clean_end > idx && current[idx..clean_end].ends_with('.') {
+                clean_end -= 1;
+            }
+            if clean_end - idx >= 12 {
+                out.push_str(&current[cursor..idx]);
+                out.push_str("[REDACTED]");
+                cursor = clean_end;
+            } else {
+                out.push_str(&current[cursor..tok_end]);
+                cursor = tok_end;
+            }
+        }
+        current = out;
+    }
+    current
 }
 
 fn provider_query_execution_sensitive_values(
@@ -841,8 +1187,26 @@ mod tests {
         };
 
         let payload = provider_query_test_attempt_payload(0, &candidate, &execution);
-        assert_eq!(payload["error_message"], json!("HTTP 502"));
-        assert!(payload["response_body"].is_null());
+        assert_eq!(
+            payload["error_message"],
+            json!("HTTP 502: authorization=[REDACTED] https://example.test")
+        );
+        assert_eq!(
+            payload.pointer("/response_body/error/message"),
+            Some(&json!("authorization=[REDACTED]"))
+        );
+        assert_eq!(
+            payload.pointer("/response_body/content"),
+            Some(&json!("password=[REDACTED]"))
+        );
+        assert_eq!(
+            payload.pointer("/response_body/access_token"),
+            Some(&json!("[REDACTED]"))
+        );
+        assert_eq!(
+            payload.pointer("/response_body/nested/password"),
+            Some(&json!("[REDACTED]"))
+        );
         let serialized = payload.to_string();
         for secret in [
             "upstream-secret",
@@ -856,13 +1220,80 @@ mod tests {
         }
 
         execution.status_code = None;
+        execution.error_message = Some(String::new());
         let network_failure_payload =
             provider_query_test_attempt_payload(0, &candidate, &execution);
         assert_eq!(
             network_failure_payload["error_message"],
             json!("Provider request failed")
         );
-        assert!(network_failure_payload["response_body"].is_null());
+    }
+
+    #[test]
+    fn failed_attempt_exposes_real_upstream_error_and_redacts_embedded_api_keys() {
+        let candidate = ProviderQueryTestCandidate {
+            endpoint: StoredProviderCatalogEndpoint::new(
+                "endpoint-1".to_string(),
+                "provider-1".to_string(),
+                "openai:chat".to_string(),
+                Some("openai".to_string()),
+                Some("chat".to_string()),
+                true,
+            )
+            .expect("endpoint"),
+            key: StoredProviderCatalogKey::new(
+                "key-1".to_string(),
+                "provider-1".to_string(),
+                "key".to_string(),
+                "api_key".to_string(),
+                None,
+                true,
+            )
+            .expect("key"),
+            effective_model: "gpt-999".to_string(),
+            scheduler_skip_reason: None,
+        };
+        let execution = ProviderQueryExecutionOutcome {
+            status: "failed",
+            skip_reason: None,
+            error_message: Some(
+                "Incorrect API key provided: sk-proj-secret123456. The model `gpt-999` does not exist."
+                    .to_string(),
+            ),
+            status_code: Some(401),
+            latency_ms: Some(12),
+            request_url: "https://api.example.test/v1/chat/completions".to_string(),
+            request_headers: BTreeMap::from([(
+                "authorization".to_string(),
+                "Bearer sk-proj-secret123456".to_string(),
+            )]),
+            request_body: json!({"model": "gpt-999"}),
+            response_headers: BTreeMap::new(),
+            response_body: Some(json!({
+                "error": {
+                    "message": "Incorrect API key provided: sk-proj-secret123456. The model `gpt-999` does not exist.",
+                    "type": "invalid_request_error",
+                    "code": "invalid_api_key"
+                }
+            })),
+        };
+
+        let payload = provider_query_test_attempt_payload(0, &candidate, &execution);
+        assert_eq!(
+            payload["error_message"],
+            json!(
+                "HTTP 401: Incorrect API key provided: [REDACTED]. The model `gpt-999` does not exist."
+            )
+        );
+        assert_eq!(payload["error_code"], json!("invalid_api_key"));
+        assert_eq!(payload["error_type"], json!("invalid_request_error"));
+        assert_eq!(
+            payload.pointer("/response_body/error/message"),
+            Some(&json!(
+                "Incorrect API key provided: [REDACTED]. The model `gpt-999` does not exist."
+            ))
+        );
+        assert!(!payload.to_string().contains("sk-proj-secret123456"));
     }
 
     #[test]

@@ -7219,9 +7219,7 @@ async fn gateway_retries_non_kiro_failover_after_success_status_without_body_imp
     assert_eq!(attempts[0]["status_code"], json!(200));
     assert_eq!(
         attempts[0]["error_message"],
-        // Attempt diagnostics intentionally expose only the status class;
-        // detailed provider response text is not returned to the admin UI.
-        json!("HTTP 200")
+        json!("Provider returned HTTP 200 without a model-test response body")
     );
     assert_eq!(attempts[1]["status"], json!("success"));
 

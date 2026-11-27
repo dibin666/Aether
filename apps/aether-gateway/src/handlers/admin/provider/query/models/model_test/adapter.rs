@@ -124,8 +124,6 @@ pub(super) fn provider_query_standard_test_unsupported_reason(
         | "openai:decisions"
         | "systemone:decisions"
         | "openai:transcription"
-        | "openai:decisions"
-        | "systemone:decisions"
         | "openai:realtime"
         | "codex:live"
         | "claude:messages"

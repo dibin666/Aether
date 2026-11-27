@@ -1915,28 +1915,98 @@ fn provider_query_standard_response_body(
     Some(body)
 }
 
+const MAX_PROVIDER_QUERY_RAW_ERROR_BODY_CHARS: usize = 8_192;
+
+fn provider_query_error_response_body(result: &aether_contracts::ExecutionResult) -> Option<Value> {
+    if let Some(json_body) = provider_query_execution_json_body(result) {
+        return Some(json_body);
+    }
+    if let Some(raw_text) = provider_query_decode_execution_body(result)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+    {
+        let bounded = if raw_text.chars().count() <= MAX_PROVIDER_QUERY_RAW_ERROR_BODY_CHARS {
+            raw_text
+        } else {
+            let prefix: String = raw_text
+                .chars()
+                .take(MAX_PROVIDER_QUERY_RAW_ERROR_BODY_CHARS)
+                .collect();
+            format!("{}...(truncated)", prefix.trim_end())
+        };
+        return Some(json!({ "raw_text": bounded }));
+    }
+    result.error.as_ref().map(|error| {
+        json!({
+            "error": {
+                "kind": error.kind,
+                "phase": error.phase,
+                "message": error.message,
+                "upstream_status": error.upstream_status,
+                "retryable": error.retryable,
+            }
+        })
+    })
+}
+
+fn provider_query_extract_error_message_from_json(value: &Value) -> Option<String> {
+    for pointer in [
+        "/error/message",
+        "/0/error/message",
+        "/error/detail",
+        "/0/error/detail",
+        "/error/error_description",
+        "/error_description",
+        "/message",
+        "/0/message",
+        "/detail",
+        "/0/detail",
+        "/errors/0/message",
+        "/error",
+    ] {
+        if let Some(message) = value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            return Some(message.to_string());
+        }
+    }
+    None
+}
+
+fn provider_query_extract_error_message_from_sse(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let payload = data.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        if let Ok(parsed) = serde_json::from_str::<Value>(payload) {
+            if let Some(message) = provider_query_extract_error_message_from_json(&parsed) {
+                return Some(message);
+            }
+        }
+    }
+    None
+}
+
 fn provider_query_extract_error_message(
     result: &aether_contracts::ExecutionResult,
 ) -> Option<String> {
     provider_query_execution_json_body(result)
         .as_ref()
-        .and_then(Value::as_object)
-        .and_then(|value| {
-            value
-                .get("error")
-                .and_then(Value::as_object)
-                .and_then(|error| error.get("message"))
-                .and_then(Value::as_str)
-                .or_else(|| value.get("message").and_then(Value::as_str))
-        })
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
+        .and_then(provider_query_extract_error_message_from_json)
         .or_else(|| {
             provider_query_decode_execution_body(result)
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
+                .map(|value| provider_query_extract_error_message_from_sse(&value).unwrap_or(value))
         })
         .or_else(|| {
             result
@@ -2163,7 +2233,7 @@ async fn provider_query_execute_kiro_test_candidate(
         )
         .await?
     } else {
-        result.body.as_ref().and_then(|body| body.json_body.clone())
+        provider_query_error_response_body(&result)
     };
     let did_fail = result.status_code >= 400;
     let error_message = if did_fail {
@@ -2172,7 +2242,8 @@ async fn provider_query_execute_kiro_test_candidate(
         && provider_query_decode_execution_body(&result)
             .is_some_and(|body| crate::ai_serving::stream_body_contains_error_event(&body))
     {
-        Some("Kiro upstream returned embedded stream error".to_string())
+        provider_query_extract_error_message(&result)
+            .or_else(|| Some("Kiro upstream returned embedded stream error".to_string()))
     } else {
         None
     };
@@ -2190,8 +2261,8 @@ async fn provider_query_execute_kiro_test_candidate(
         request_url,
         request_headers,
         request_body: provider_request_body,
+        response_body: response_body.or_else(|| provider_query_error_response_body(&result)),
         response_headers: result.headers,
-        response_body,
     })
 }
 
@@ -2787,7 +2858,7 @@ async fn provider_query_execute_openai_image_test_candidate(
             Ok(None) | Err(_) => provider_query_execution_json_body(&result),
         }
     } else {
-        provider_query_execution_json_body(&result)
+        provider_query_error_response_body(&result)
     };
     let did_fail = result.status_code >= 400;
     let error_message = if did_fail {
@@ -2796,7 +2867,8 @@ async fn provider_query_execute_openai_image_test_candidate(
         && provider_query_decode_execution_body(&result)
             .is_some_and(|body| crate::ai_serving::stream_body_contains_error_event(&body))
     {
-        Some("OpenAI image upstream returned embedded stream error".to_string())
+        provider_query_extract_error_message(&result)
+            .or_else(|| Some("OpenAI image upstream returned embedded stream error".to_string()))
     } else {
         None
     };
@@ -2814,8 +2886,8 @@ async fn provider_query_execute_openai_image_test_candidate(
         request_url,
         request_headers,
         request_body: provider_request_body,
+        response_body: response_body.or_else(|| provider_query_error_response_body(&result)),
         response_headers: result.headers,
-        response_body,
     })
 }
 
@@ -3118,7 +3190,7 @@ async fn provider_query_execute_antigravity_test_candidate(
             Ok(None) | Err(_) => result.body.as_ref().and_then(|body| body.json_body.clone()),
         }
     } else {
-        result.body.as_ref().and_then(|body| body.json_body.clone())
+        provider_query_error_response_body(&result)
     };
     let did_fail = result.status_code >= 400;
     let error_message = if did_fail {
@@ -3136,8 +3208,8 @@ async fn provider_query_execute_antigravity_test_candidate(
         request_url,
         request_headers,
         request_body: provider_request_body,
+        response_body: response_body.or_else(|| provider_query_error_response_body(&result)),
         response_headers: result.headers,
-        response_body,
     })
 }
 
@@ -3288,7 +3360,11 @@ async fn provider_query_execute_grok_test_candidate(
             });
         }
     };
-    let response_body = result.body.as_ref().and_then(|body| body.json_body.clone());
+    let response_body = if result.status_code < 400 {
+        result.body.as_ref().and_then(|body| body.json_body.clone())
+    } else {
+        provider_query_error_response_body(&result)
+    };
     let did_fail = result.status_code >= 400 || response_body.is_none();
     let error_message = if did_fail {
         provider_query_extract_error_message(&result).or_else(|| {
@@ -3312,8 +3388,8 @@ async fn provider_query_execute_grok_test_candidate(
         request_url,
         request_headers,
         request_body: provider_request_body,
+        response_body: response_body.or_else(|| provider_query_error_response_body(&result)),
         response_headers: result.headers,
-        response_body,
     })
 }
 
@@ -3623,15 +3699,15 @@ async fn provider_query_execute_openai_transcription_test_candidate(
             });
         }
     };
-    let response_body = provider_query_execution_json_body(&result).or_else(|| {
-        (result.status_code < 400)
-            .then(|| {
-                provider_query_decode_execution_body(&result)
-                    .and_then(|bytes| String::from_utf8(bytes).ok())
-                    .map(|text| json!({ "text": text }))
-            })
-            .flatten()
-    });
+    let response_body = if result.status_code < 400 {
+        provider_query_execution_json_body(&result).or_else(|| {
+            provider_query_decode_execution_body(&result)
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .map(|text| json!({ "text": text }))
+        })
+    } else {
+        provider_query_error_response_body(&result)
+    };
     let missing_success_body = result.status_code < 400 && response_body.is_none();
     let did_fail = result.status_code >= 400 || missing_success_body;
     let error_message = did_fail.then(|| {
@@ -3982,11 +4058,7 @@ async fn provider_query_execute_standard_test_candidate(
             );
             provider_request_body
         }
-        "openai:search"
-        | "gemini:interactions"
-        | "gemini:decisions"
-        | "openai:decisions"
-        | "systemone:decisions" => {
+        "openai:search" | "gemini:interactions" => {
             let family = if normalized_provider_api_format.starts_with("gemini:") {
                 crate::provider_transport::SameFormatProviderFamily::Gemini
             } else {
@@ -4490,7 +4562,7 @@ async fn provider_query_execute_standard_test_candidate(
             private_report_context.as_ref(),
         )
     } else {
-        result.body.as_ref().and_then(|body| body.json_body.clone())
+        provider_query_error_response_body(&result)
     };
     let missing_success_body = result.status_code < 400 && response_body.is_none();
     let did_fail = result.status_code >= 400 || missing_success_body;
@@ -4516,13 +4588,15 @@ async fn provider_query_execute_standard_test_candidate(
         request_url,
         request_headers,
         request_body: provider_request_body,
-        response_body: response_body.or_else(|| {
-            provider_query_standard_response_body(
-                provider_api_format,
-                &result,
-                private_report_context.as_ref(),
-            )
-        }),
+        response_body: response_body
+            .or_else(|| {
+                provider_query_standard_response_body(
+                    provider_api_format,
+                    &result,
+                    private_report_context.as_ref(),
+                )
+            })
+            .or_else(|| provider_query_error_response_body(&result)),
         response_headers: result.headers,
     })
 }
@@ -4693,7 +4767,7 @@ async fn provider_query_execute_windsurf_test_candidate(
             Ok(None) | Err(_) => result.body.as_ref().and_then(|body| body.json_body.clone()),
         }
     } else {
-        result.body.as_ref().and_then(|body| body.json_body.clone())
+        provider_query_error_response_body(&result)
     };
     let missing_success_body = result.status_code < 400 && response_body.is_none();
     let did_fail = result.status_code >= 400 || missing_success_body;
@@ -4719,8 +4793,8 @@ async fn provider_query_execute_windsurf_test_candidate(
         request_url,
         request_headers,
         request_body: provider_request_body,
+        response_body: response_body.or_else(|| provider_query_error_response_body(&result)),
         response_headers: result.headers,
-        response_body,
     })
 }
 
@@ -4874,7 +4948,11 @@ async fn provider_query_execute_antigravity_v1internal_rpc_test_candidate(
             });
         }
     };
-    let response_body = provider_query_execution_json_body(&result);
+    let response_body = if result.status_code < 400 {
+        provider_query_execution_json_body(&result)
+    } else {
+        provider_query_error_response_body(&result)
+    };
     let missing_success_body = result.status_code < 400 && response_body.is_none();
     let did_fail = result.status_code >= 400 || missing_success_body;
     let error_message = if did_fail {
@@ -5691,7 +5769,11 @@ async fn provider_query_execute_video_test_candidate(
             });
         }
     };
-    let response_body = provider_query_execution_json_body(&result);
+    let response_body = if result.status_code < 400 {
+        provider_query_execution_json_body(&result)
+    } else {
+        provider_query_error_response_body(&result)
+    };
     let missing_success_body = result.status_code < 400 && response_body.is_none();
     let did_fail = result.status_code >= 400 || missing_success_body;
     let error_message = if did_fail {
@@ -5890,7 +5972,11 @@ async fn provider_query_execute_gemini_files_test_candidate(
             });
         }
     };
-    let response_body = provider_query_execution_json_body(&result);
+    let response_body = if result.status_code < 400 {
+        provider_query_execution_json_body(&result)
+    } else {
+        provider_query_error_response_body(&result)
+    };
     let missing_success_body = result.status_code < 400 && response_body.is_none();
     let did_fail = result.status_code >= 400 || missing_success_body;
     let error_message = if did_fail {
