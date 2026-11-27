@@ -444,6 +444,18 @@ fn provider_query_test_mode(payload: &Value) -> &str {
         .unwrap_or("global")
 }
 
+fn provider_query_test_mode_kind(payload: &Value) -> &str {
+    payload
+        .get("test_mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("default")
+}
+
+const PROVIDER_QUERY_DEFAULT_TEST_PNG_DATA_URL: &str =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRX0AAAAASUVORK5CYII=";
+
 fn provider_query_should_apply_model_mapping(payload: &Value) -> bool {
     payload
         .get("apply_model_mapping")
@@ -595,6 +607,13 @@ fn provider_query_build_test_request_body_for_api_format_with_search_session(
                     .filter(|value| value_has_non_empty_text(Some(value)))
                 {
                     object.insert("input".to_string(), prompt);
+                } else if client_api_format == "openai:responses:compact" {
+                    if let Some(messages) = object
+                        .remove("messages")
+                        .filter(|value| value_has_non_empty_text(Some(value)))
+                    {
+                        object.insert("input".to_string(), messages);
+                    }
                 }
             }
             if matches!(
@@ -604,10 +623,11 @@ fn provider_query_build_test_request_body_for_api_format_with_search_session(
             {
                 object.remove("prompt");
             }
-            if client_api_format == "openai:responses:compact"
-                && value_has_non_empty_text(object.get("input"))
-            {
-                object.remove("messages");
+            if client_api_format == "openai:responses:compact" {
+                if value_has_non_empty_text(object.get("input")) {
+                    object.remove("messages");
+                }
+                object.remove("max_tokens");
             }
             if client_api_format == "openai:search" {
                 provider_query_ensure_search_test_fields(object, payload, search_session_id);
@@ -644,11 +664,15 @@ fn provider_query_build_test_request_body_for_api_format_with_search_session(
             "return_documents": true,
             "top_n": 4,
         }),
-        "openai:responses" | "openai:responses:compact" => json!({
+        "openai:responses" => json!({
             "model": model,
             "input": message,
             "max_output_tokens": 30,
             "stream": true,
+        }),
+        "openai:responses:compact" => json!({
+            "model": model,
+            "input": message,
         }),
         "openai:search" => json!({
             "id": provider_query_search_test_session_id(search_session_id),
@@ -658,6 +682,34 @@ fn provider_query_build_test_request_body_for_api_format_with_search_session(
                 "search_query": [{"q": message}]
             },
             "max_output_tokens": 256,
+        }),
+        "gemini:interactions" => json!({
+            "model": model,
+            "input": message,
+        }),
+        "openai:video" => json!({
+            "model": model,
+            "prompt": message,
+            "seconds": "4",
+        }),
+        "gemini:video" => json!({
+            "instances": [{
+                "prompt": message,
+            }],
+            "parameters": {
+                "aspectRatio": "16:9",
+            },
+        }),
+        "gemini:files" => json!({
+            "file": {
+                "displayName": "aether-model-test.txt",
+            },
+        }),
+        "openai:realtime" | "codex:live" => json!({
+            "type": "session.update",
+            "session": {
+                "model": model,
+            },
         }),
         "claude:messages" => json!({
             "model": model,
@@ -732,7 +784,10 @@ fn provider_query_insert_default_test_conversation(
                 .entry("top_n".to_string())
                 .or_insert_with(|| Value::from(4_u64));
         }
-        "openai:responses" | "openai:responses:compact" | "openai:search" => {
+        "openai:responses"
+        | "openai:responses:compact"
+        | "openai:search"
+        | "gemini:interactions" => {
             object.insert("input".to_string(), Value::String(message));
         }
         "claude:messages" => {
@@ -862,10 +917,29 @@ fn provider_query_request_body_has_conversation_for_api_format(
     match provider_query_normalize_api_format_alias(client_api_format).as_str() {
         "gemini:decisions" | "openai:decisions" => value_has_non_empty_text(body.get("input")),
         "systemone:decisions" => value_has_non_empty_text(body.get("state")),
-        "openai:responses" | "openai:responses:compact" | "openai:search" => {
+        "openai:responses" | "openai:search" => {
             value_has_non_empty_text(body.get("input"))
                 || value_has_non_empty_text(body.get("prompt"))
         }
+        "openai:responses:compact" => {
+            value_has_non_empty_text(body.get("input"))
+                || value_has_non_empty_text(body.get("prompt"))
+                || body
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .is_some_and(|messages| {
+                        messages
+                            .iter()
+                            .any(|message| value_has_non_empty_text(message.get("content")))
+                    })
+        }
+        "gemini:generate_content" => {
+            body.get("contents")
+                .and_then(Value::as_array)
+                .is_some_and(|contents| !contents.is_empty())
+                || provider_query_request_body_has_conversation(body)
+        }
+        "gemini:interactions" => value_has_non_empty_text(body.get("input")),
         "claude:messages" => {
             body.get("messages")
                 .and_then(Value::as_array)
@@ -877,7 +951,12 @@ fn provider_query_request_body_has_conversation_for_api_format(
                 .unwrap_or(false)
                 || value_has_non_empty_text(body.get("system"))
         }
-        _ => provider_query_request_body_has_conversation(body),
+        _ => {
+            body.get("contents")
+                .and_then(Value::as_array)
+                .is_some_and(|contents| !contents.is_empty())
+                || provider_query_request_body_has_conversation(body)
+        }
     }
 }
 
@@ -1766,6 +1845,9 @@ fn provider_query_aggregate_standard_stream_sync_response(
         }
         "claude:messages" => crate::ai_serving::aggregate_claude_stream_sync_response(body),
         "gemini:generate_content" => crate::ai_serving::aggregate_gemini_stream_sync_response(body),
+        "gemini:interactions" => {
+            crate::ai_serving::api::aggregate_gemini_interactions_stream_sync_response(body)
+        }
         _ => None,
     }
 }
@@ -2171,27 +2253,52 @@ fn provider_query_build_openai_image_test_request_body_for_route(
     model: &str,
     route_path: &str,
 ) -> Value {
+    let force_edit = provider_query_test_mode_kind(payload).eq_ignore_ascii_case("edit")
+        || model.trim().eq_ignore_ascii_case("grok-imagine-image-edit");
     if let Some(mut body) = provider_query_extract_request_body(payload) {
         if let Some(object) = body.as_object_mut() {
-            if route_path.ends_with("/test-model-failover") {
+            if route_path.ends_with("/test-model-failover")
+                || provider_query_extract_mapped_model_name(payload).is_some()
+            {
                 object.insert("model".to_string(), Value::String(model.to_string()));
             } else {
                 object
                     .entry("model".to_string())
                     .or_insert_with(|| Value::String(model.to_string()));
             }
+            if force_edit
+                && object.get("image").is_none()
+                && !object
+                    .get("images")
+                    .and_then(Value::as_array)
+                    .is_some_and(|images| !images.is_empty())
+            {
+                object.insert(
+                    "image".to_string(),
+                    Value::String(PROVIDER_QUERY_DEFAULT_TEST_PNG_DATA_URL.to_string()),
+                );
+            }
         }
         return body;
     }
 
-    json!({
+    let mut body = json!({
         "model": model,
         "prompt": provider_query_extract_message(payload)
             .unwrap_or_else(|| DEFAULT_PROVIDER_QUERY_TEST_MESSAGE.to_string()),
         "n": 1,
         "size": "1024x1024",
         "stream": true,
-    })
+    });
+    if force_edit {
+        if let Some(object) = body.as_object_mut() {
+            object.insert(
+                "image".to_string(),
+                Value::String(PROVIDER_QUERY_DEFAULT_TEST_PNG_DATA_URL.to_string()),
+            );
+        }
+    }
+    body
 }
 
 fn provider_query_chatgpt_web_image_internal_url(base_url: &str) -> String {
@@ -2335,7 +2442,8 @@ async fn provider_query_execute_openai_image_test_candidate(
         route_path,
     );
     let incoming_request_headers = provider_query_extract_request_headers(payload);
-    let image_request_path = if request_body.get("image").is_some()
+    let image_request_path = if provider_query_test_mode_kind(payload).eq_ignore_ascii_case("edit")
+        || request_body.get("image").is_some()
         || request_body
             .get("images")
             .and_then(Value::as_array)
@@ -2568,13 +2676,30 @@ async fn provider_query_execute_openai_image_test_candidate(
             "mapped_model": mapped_model,
             "image_request": image_request.clone(),
         });
-        state
+        match state
             .execute_execution_runtime_sync_plan_with_report_context(
                 Some(trace_id),
                 &plan,
                 Some(&report_context),
             )
-            .await?
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                return Ok(ProviderQueryExecutionOutcome {
+                    status: "failed",
+                    skip_reason: None,
+                    error_message: Some(format!("model test execution failed: {err:?}")),
+                    status_code: None,
+                    latency_ms: None,
+                    request_url,
+                    request_headers,
+                    request_body: provider_request_body,
+                    response_headers: BTreeMap::new(),
+                    response_body: None,
+                });
+            }
+        }
     } else if is_chatgpt_web {
         let report_context = json!({
             "client_api_format": "openai:image",
@@ -2588,22 +2713,67 @@ async fn provider_query_execute_openai_image_test_candidate(
             Some(&report_context),
         )
         .await
-        .map_err(|err| GatewayError::Internal(err.to_string()))?
         {
-            Some(result) => result,
-            None => {
-                state
-                    .execute_execution_runtime_sync_plan(Some(trace_id), &plan)
-                    .await?
+            Ok(Some(result)) => result,
+            Ok(None) => match state
+                .execute_execution_runtime_sync_plan(Some(trace_id), &plan)
+                .await
+            {
+                Ok(result) => result,
+                Err(err) => {
+                    return Ok(ProviderQueryExecutionOutcome {
+                        status: "failed",
+                        skip_reason: None,
+                        error_message: Some(format!("model test execution failed: {err:?}")),
+                        status_code: None,
+                        latency_ms: None,
+                        request_url,
+                        request_headers,
+                        request_body: provider_request_body,
+                        response_headers: BTreeMap::new(),
+                        response_body: None,
+                    });
+                }
+            },
+            Err(err) => {
+                return Ok(ProviderQueryExecutionOutcome {
+                    status: "failed",
+                    skip_reason: None,
+                    error_message: Some(format!("model test execution failed: {err}")),
+                    status_code: None,
+                    latency_ms: None,
+                    request_url,
+                    request_headers,
+                    request_body: provider_request_body,
+                    response_headers: BTreeMap::new(),
+                    response_body: None,
+                });
             }
         }
     } else {
-        state
+        match state
             .execute_execution_runtime_sync_plan(Some(trace_id), &plan)
-            .await?
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                return Ok(ProviderQueryExecutionOutcome {
+                    status: "failed",
+                    skip_reason: None,
+                    error_message: Some(format!("model test execution failed: {err:?}")),
+                    status_code: None,
+                    latency_ms: None,
+                    request_url,
+                    request_headers,
+                    request_body: provider_request_body,
+                    response_headers: BTreeMap::new(),
+                    response_body: None,
+                });
+            }
+        }
     };
     let response_body = if result.status_code < 400 {
-        provider_query_finalize_openai_image_result(
+        match provider_query_finalize_openai_image_result(
             route_path,
             trace_id,
             requested_model,
@@ -2611,8 +2781,11 @@ async fn provider_query_execute_openai_image_test_candidate(
             &image_request,
             &result,
         )
-        .await?
-        .or_else(|| provider_query_execution_json_body(&result))
+        .await
+        {
+            Ok(Some(finalized)) => Some(finalized),
+            Ok(None) | Err(_) => provider_query_execution_json_body(&result),
+        }
     } else {
         provider_query_execution_json_body(&result)
     };
@@ -2723,6 +2896,24 @@ async fn provider_query_execute_antigravity_test_candidate(
         ));
     };
 
+    let test_mode = provider_query_test_mode_kind(payload);
+    if matches!(
+        test_mode.to_ascii_lowercase().as_str(),
+        "load_code_assist" | "fetch_available_models" | "retrieve_user_quota"
+    ) {
+        return provider_query_execute_antigravity_v1internal_rpc_test_candidate(
+            state,
+            provider,
+            candidate,
+            &mut transport,
+            payload,
+            route_path,
+            trace_id,
+            test_mode,
+        )
+        .await;
+    }
+
     let mut request_body = provider_query_build_test_request_body_for_route(
         payload,
         &candidate.effective_model,
@@ -2730,6 +2921,14 @@ async fn provider_query_execute_antigravity_test_candidate(
     );
     if let Some(object) = request_body.as_object_mut() {
         object.insert("stream".to_string(), Value::Bool(false));
+        if payload
+            .get("request_body")
+            .and_then(|body| body.get("max_tokens"))
+            .is_none()
+            && object.get("max_tokens").and_then(Value::as_u64) == Some(30)
+        {
+            object.insert("max_tokens".to_string(), Value::from(1024_u64));
+        }
     }
     let request_model =
         provider_query_request_body_model(&request_body, &candidate.effective_model).to_string();
@@ -2905,7 +3104,7 @@ async fn provider_query_execute_antigravity_test_candidate(
         }
     };
     let response_body = if result.status_code < 400 {
-        provider_query_finalize_antigravity_result(
+        match provider_query_finalize_antigravity_result(
             route_path,
             trace_id,
             requested_model,
@@ -2913,8 +3112,11 @@ async fn provider_query_execute_antigravity_test_candidate(
             &request_body,
             &result,
         )
-        .await?
-        .or_else(|| result.body.as_ref().and_then(|body| body.json_body.clone()))
+        .await
+        {
+            Ok(Some(finalized)) => Some(finalized),
+            Ok(None) | Err(_) => result.body.as_ref().and_then(|body| body.json_body.clone()),
+        }
     } else {
         result.body.as_ref().and_then(|body| body.json_body.clone())
     };
@@ -3150,15 +3352,73 @@ fn provider_query_build_transcription_test_wav() -> Vec<u8> {
 fn provider_query_build_transcription_test_multipart(
     model: &str,
     boundary: &str,
+    request_body: Option<&Map<String, Value>>,
 ) -> (Vec<u8>, Value) {
     let wav = provider_query_build_transcription_test_wav();
-    let mut body = Vec::with_capacity(wav.len() + model.len() + 320);
+    let mut body = Vec::with_capacity(wav.len() + model.len() + 512);
     body.extend_from_slice(
         format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n"
         )
         .as_bytes(),
     );
+    let mut preview_map = Map::new();
+    preview_map.insert("model".to_string(), Value::String(model.to_string()));
+    if let Some(fields) = request_body {
+        for field_name in ["language", "prompt", "response_format", "temperature"] {
+            if let Some(value) = fields.get(field_name) {
+                let text = match value {
+                    Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                };
+                if let Some(text) = text {
+                    body.extend_from_slice(
+                        format!(
+                            "--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"\r\n\r\n{text}\r\n"
+                        )
+                        .as_bytes(),
+                    );
+                    preview_map.insert(field_name.to_string(), value.clone());
+                }
+            }
+        }
+        if let Some(granularities) = fields
+            .get("timestamp_granularities")
+            .or_else(|| fields.get("timestamp_granularities[]"))
+        {
+            match granularities {
+                Value::Array(items) => {
+                    for item in items {
+                        if let Some(text) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            body.extend_from_slice(
+                                format!(
+                                    "--{boundary}\r\nContent-Disposition: form-data; name=\"timestamp_granularities[]\"\r\n\r\n{text}\r\n"
+                                )
+                                .as_bytes(),
+                            );
+                        }
+                    }
+                    preview_map
+                        .insert("timestamp_granularities".to_string(), granularities.clone());
+                }
+                Value::String(text) if !text.trim().is_empty() => {
+                    let trimmed = text.trim();
+                    body.extend_from_slice(
+                        format!(
+                            "--{boundary}\r\nContent-Disposition: form-data; name=\"timestamp_granularities[]\"\r\n\r\n{trimmed}\r\n"
+                        )
+                        .as_bytes(),
+                    );
+                    preview_map.insert(
+                        "timestamp_granularities".to_string(),
+                        Value::Array(vec![Value::String(trimmed.to_string())]),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
     body.extend_from_slice(
         format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{PROVIDER_QUERY_TRANSCRIPTION_TEST_FILENAME}\"\r\nContent-Type: audio/wav\r\n\r\n"
@@ -3167,17 +3427,17 @@ fn provider_query_build_transcription_test_multipart(
     );
     body.extend_from_slice(&wav);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let preview = json!({
-        "model": model,
-        "file": {
+    preview_map.insert(
+        "file".to_string(),
+        json!({
             "filename": PROVIDER_QUERY_TRANSCRIPTION_TEST_FILENAME,
             "content_type": "audio/wav",
             "duration_seconds": PROVIDER_QUERY_TRANSCRIPTION_TEST_DURATION_SECONDS,
             "sample_rate_hz": PROVIDER_QUERY_TRANSCRIPTION_TEST_SAMPLE_RATE,
             "size_bytes": wav.len(),
-        }
-    });
-    (body, preview)
+        }),
+    );
+    (body, Value::Object(preview_map))
 }
 
 async fn provider_query_execute_openai_transcription_test_candidate(
@@ -3188,9 +3448,14 @@ async fn provider_query_execute_openai_transcription_test_candidate(
     route_path: &str,
     trace_id: &str,
 ) -> Result<ProviderQueryExecutionOutcome, GatewayError> {
-    let Some(transport) = state
-        .read_provider_transport_snapshot(&provider.id, &candidate.endpoint.id, &candidate.key.id)
-        .await?
+    let Some(transport) = provider_query_read_test_transport(
+        state,
+        &provider.id,
+        &candidate.endpoint.id,
+        &candidate.key.id,
+        provider_query_extract_api_key_ids(payload).as_ref(),
+    )
+    .await?
     else {
         return Ok(provider_query_skipped_execution_outcome(
             Value::Null,
@@ -3238,8 +3503,12 @@ async fn provider_query_execute_openai_transcription_test_candidate(
 
     let boundary = format!("aether-model-test-{}", Uuid::new_v4().simple());
     let content_type = format!("multipart/form-data; boundary={boundary}");
-    let (multipart_body, request_preview) =
-        provider_query_build_transcription_test_multipart(&candidate.effective_model, &boundary);
+    let custom_request_body = provider_query_extract_request_body(payload);
+    let (multipart_body, request_preview) = provider_query_build_transcription_test_multipart(
+        &candidate.effective_model,
+        &boundary,
+        custom_request_body.as_ref().and_then(Value::as_object),
+    );
     let incoming_request_headers = provider_query_extract_request_headers(payload);
     let mut synthetic_request = http::Request::builder()
         .uri(route_path)
@@ -3334,10 +3603,35 @@ async fn provider_query_execute_openai_transcription_test_candidate(
         transport_profile: state.resolve_transport_profile(&transport),
         timeouts: state.resolve_transport_execution_timeouts(&transport),
     };
-    let result = state
+    let result = match state
         .execute_execution_runtime_sync_plan(Some(trace_id), &plan)
-        .await?;
-    let response_body = provider_query_execution_json_body(&result);
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            return Ok(ProviderQueryExecutionOutcome {
+                status: "failed",
+                skip_reason: None,
+                error_message: Some(format!("model test execution failed: {err:?}")),
+                status_code: None,
+                latency_ms: None,
+                request_url,
+                request_headers,
+                request_body: request_preview,
+                response_headers: BTreeMap::new(),
+                response_body: None,
+            });
+        }
+    };
+    let response_body = provider_query_execution_json_body(&result).or_else(|| {
+        (result.status_code < 400)
+            .then(|| {
+                provider_query_decode_execution_body(&result)
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .map(|text| json!({ "text": text }))
+            })
+            .flatten()
+    });
     let missing_success_body = result.status_code < 400 && response_body.is_none();
     let did_fail = result.status_code >= 400 || missing_success_body;
     let error_message = did_fail.then(|| {
@@ -3430,6 +3724,35 @@ async fn provider_query_execute_standard_test_candidate(
         ));
     }
 
+    let test_mode = provider_query_test_mode_kind(payload);
+    if normalized_provider_api_format == "openai:responses"
+        && test_mode.eq_ignore_ascii_case("websocket")
+    {
+        return provider_query_execute_responses_websocket_test_candidate(
+            state,
+            provider,
+            candidate,
+            &transport,
+            payload,
+            route_path,
+            trace_id,
+            original_request_body,
+        )
+        .await;
+    }
+
+    let api_operation = if normalized_provider_api_format == "claude:messages"
+        && test_mode.eq_ignore_ascii_case("count_tokens")
+    {
+        Some(aether_ai_formats::ApiOperation::ClaudeCountTokens)
+    } else if normalized_provider_api_format == "openai:responses"
+        && test_mode.eq_ignore_ascii_case("trace_summarize")
+    {
+        Some(aether_ai_formats::ApiOperation::OpenAiMemoriesSummarize)
+    } else {
+        None
+    };
+
     let incoming_request_headers = provider_query_extract_request_headers(payload);
     let mut request_body = original_request_body.clone();
     if let Some(object) = request_body.as_object_mut() {
@@ -3438,15 +3761,29 @@ async fn provider_query_execute_standard_test_candidate(
     let request_model =
         provider_query_request_body_model(&request_body, &candidate.effective_model);
 
-    let upstream_is_stream = provider_query_resolve_standard_test_upstream_is_stream(
-        transport.endpoint.config.as_ref(),
-        transport.provider.provider_type.as_str(),
-        provider_api_format,
-    );
-    let require_body_stream_field = provider_query_request_requires_body_stream_field(
-        &request_body,
-        transport.endpoint.config.as_ref(),
-    );
+    let upstream_is_stream = if api_operation.is_some() {
+        false
+    } else {
+        provider_query_resolve_standard_test_upstream_is_stream(
+            transport.endpoint.config.as_ref(),
+            transport.provider.provider_type.as_str(),
+            provider_api_format,
+        )
+    };
+    let require_body_stream_field = if api_operation.is_some() {
+        false
+    } else {
+        provider_query_request_requires_body_stream_field(
+            &request_body,
+            transport.endpoint.config.as_ref(),
+        )
+    };
+    let is_claude_code = transport
+        .provider
+        .provider_type
+        .trim()
+        .eq_ignore_ascii_case("claude_code");
+    let is_vertex = crate::provider_transport::is_vertex_transport_context(&transport);
     let mut provider_request_body = match normalized_provider_api_format.as_str() {
         "gemini:decisions" | "openai:decisions" | "systemone:decisions" => {
             let mut body = request_body.clone();
@@ -3491,19 +3828,53 @@ async fn provider_query_execute_standard_test_candidate(
             provider_request_body
         }
         "claude:messages" | "gemini:generate_content" => {
-            let Some(mut provider_request_body) =
+            let mut source_body = request_body.clone();
+            let preserve_native_gemini = normalized_provider_api_format
+                == "gemini:generate_content"
+                && source_body
+                    .get("contents")
+                    .and_then(Value::as_array)
+                    .is_some_and(|contents| !contents.is_empty());
+            if normalized_provider_api_format == "gemini:generate_content"
+                && !preserve_native_gemini
+                && payload
+                    .get("request_body")
+                    .and_then(|body| body.get("max_tokens"))
+                    .is_none()
+            {
+                if let Some(object) = source_body.as_object_mut() {
+                    if object.get("max_tokens").and_then(Value::as_u64) == Some(30) {
+                        object.insert("max_tokens".to_string(), Value::from(1024_u64));
+                    }
+                }
+            }
+            let Some(mut provider_request_body) = (if preserve_native_gemini {
+                if let Some(object) = source_body.as_object_mut() {
+                    object.remove("model");
+                    object.remove("stream");
+                }
+                Some(source_body)
+            } else {
                 crate::ai_serving::build_cross_format_openai_chat_request_body(
-                    &request_body,
+                    &source_body,
                     request_model,
                     normalized_provider_api_format.as_str(),
                     upstream_is_stream,
                 )
-            else {
+            }) else {
                 return Ok(provider_query_skipped_execution_outcome(
                     request_body.clone(),
                     format!("Provider request body could not be built for {provider_api_format}"),
                 ));
             };
+            if normalized_provider_api_format == "claude:messages"
+                && api_operation == Some(aether_ai_formats::ApiOperation::ClaudeCountTokens)
+            {
+                if let Some(object) = provider_request_body.as_object_mut() {
+                    object.remove("stream");
+                    object.remove("max_tokens");
+                }
+            }
             if !crate::provider_transport::apply_local_body_rules_with_request_headers(
                 &mut provider_request_body,
                 transport.endpoint.body_rules.as_ref(),
@@ -3515,7 +3886,55 @@ async fn provider_query_execute_standard_test_candidate(
                     format!("Provider request body rules rejected {provider_api_format}"),
                 ));
             }
+            if normalized_provider_api_format == "claude:messages" && is_claude_code {
+                crate::provider_transport::claude_code::apply_claude_code_body_mimicry_for_transport(
+                    &mut provider_request_body,
+                    &transport,
+                    provider_api_format,
+                );
+            }
+            if normalized_provider_api_format == "claude:messages" && is_vertex {
+                if let Some(object) = provider_request_body.as_object_mut() {
+                    object.remove("model");
+                    object
+                        .entry("anthropic_version".to_string())
+                        .or_insert_with(|| Value::String("vertex-2023-10-16".to_string()));
+                }
+            }
             provider_request_body
+        }
+        "openai:responses"
+            if api_operation == Some(aether_ai_formats::ApiOperation::OpenAiMemoriesSummarize) =>
+        {
+            let mut body = provider_query_extract_request_body(payload).unwrap_or_else(|| {
+                let message = provider_query_extract_message(payload)
+                    .unwrap_or_else(|| DEFAULT_PROVIDER_QUERY_TEST_MESSAGE.to_string());
+                json!({
+                    "model": request_model,
+                    "traces": [{
+                        "messages": [{"role": "user", "content": message}]
+                    }],
+                })
+            });
+            if let Some(object) = body.as_object_mut() {
+                object.insert(
+                    "model".to_string(),
+                    Value::String(request_model.to_string()),
+                );
+                object.remove("stream");
+            }
+            if !crate::provider_transport::apply_local_body_rules_with_request_headers(
+                &mut body,
+                transport.endpoint.body_rules.as_ref(),
+                Some(&request_body),
+                Some(&incoming_request_headers),
+            ) {
+                return Ok(provider_query_skipped_execution_outcome(
+                    request_body.clone(),
+                    format!("Provider request body rules rejected {provider_api_format}"),
+                ));
+            }
+            body
         }
         "openai:responses" | "openai:responses:compact" => {
             let Some(mut provider_request_body) =
@@ -3563,7 +3982,16 @@ async fn provider_query_execute_standard_test_candidate(
             );
             provider_request_body
         }
-        "openai:search" => {
+        "openai:search"
+        | "gemini:interactions"
+        | "gemini:decisions"
+        | "openai:decisions"
+        | "systemone:decisions" => {
+            let family = if normalized_provider_api_format.starts_with("gemini:") {
+                crate::provider_transport::SameFormatProviderFamily::Gemini
+            } else {
+                crate::provider_transport::SameFormatProviderFamily::Standard
+            };
             let Some(mut provider_request_body) =
                 crate::provider_transport::build_same_format_provider_request_body(
                     crate::provider_transport::SameFormatProviderRequestBodyInput {
@@ -3572,14 +4000,14 @@ async fn provider_query_execute_standard_test_candidate(
                         client_api_format,
                         provider_api_format,
                         source_model: request_body.get("model").and_then(Value::as_str),
-                        family: crate::provider_transport::SameFormatProviderFamily::Standard,
+                        family,
                         body_rules: transport.endpoint.body_rules.as_ref(),
                         request_headers: Some(&incoming_request_headers),
                         upstream_is_stream,
                         force_body_stream_field: require_body_stream_field,
                         kiro_auth_config: None,
                         is_claude_code: false,
-                        is_vertex: false,
+                        is_vertex,
                         enable_model_directives: false,
                     },
                 )
@@ -3656,11 +4084,18 @@ async fn provider_query_execute_standard_test_candidate(
             ));
         }
     };
-    crate::ai_serving::enforce_request_body_stream_field(
+    if api_operation.is_none() {
+        crate::ai_serving::enforce_request_body_stream_field(
+            &mut provider_request_body,
+            provider_api_format,
+            upstream_is_stream,
+            require_body_stream_field,
+        );
+    }
+    crate::ai_serving::apply_xai_upstream_payload_edits(
         &mut provider_request_body,
+        transport.provider.provider_type.as_str(),
         provider_api_format,
-        upstream_is_stream,
-        require_body_stream_field,
     );
     let source_model = provider_query_request_body_model(&request_body, request_model);
     let codex_model_capabilities = crate::ai_serving::codex_model_capabilities_for_transport(
@@ -3777,9 +4212,10 @@ async fn provider_query_execute_standard_test_candidate(
             | "openai:search"
             | "openai:decisions"
             | "systemone:decisions"
-            | "gemini:decisions"
             | "claude:messages"
             | "gemini:generate_content"
+            | "gemini:interactions"
+            | "gemini:decisions"
             | "openai:embedding"
             | "gemini:embedding"
             | "jina:embedding"
@@ -3789,33 +4225,40 @@ async fn provider_query_execute_standard_test_candidate(
             | "jina:rerank" => state.resolve_local_oauth_header_auth(&transport).await?,
             _ => None,
         };
-    let auth = match crate::ai_serving::normalize_api_format_alias(provider_api_format).as_str() {
-        "openai:chat"
-        | "openai:responses"
-        | "openai:responses:compact"
-        | "openai:search"
-        | "openai:decisions"
-        | "systemone:decisions"
-        | "openai:embedding"
-        | "jina:embedding"
-        | "doubao:embedding"
-        | "aliyun:multimodal_embedding"
-        | "openai:rerank"
-        | "jina:rerank" => {
-            crate::provider_transport::auth::resolve_local_openai_bearer_auth(&transport)
-                .or(oauth_auth)
+    let auth = if is_vertex {
+        if uses_vertex_query_auth {
+            oauth_auth
+        } else {
+            oauth_auth.or_else(|| {
+                crate::provider_transport::auth::resolve_local_openai_bearer_auth(&transport)
+            })
         }
-        "claude:messages" => {
-            crate::provider_transport::auth::resolve_local_standard_auth(&transport).or(oauth_auth)
-        }
-        "gemini:generate_content" | "gemini:embedding" | "gemini:decisions" => {
-            if uses_vertex_query_auth {
-                oauth_auth
-            } else {
-                state.resolve_local_gemini_auth(&transport).or(oauth_auth)
+    } else {
+        match crate::ai_serving::normalize_api_format_alias(provider_api_format).as_str() {
+            "openai:chat"
+            | "openai:responses"
+            | "openai:responses:compact"
+            | "openai:search"
+            | "openai:decisions"
+            | "openai:embedding"
+            | "jina:embedding"
+            | "doubao:embedding"
+            | "aliyun:multimodal_embedding"
+            | "openai:rerank"
+            | "jina:rerank" => {
+                crate::provider_transport::auth::resolve_local_openai_bearer_auth(&transport)
+                    .or(oauth_auth)
             }
+            "claude:messages" | "systemone:decisions" => {
+                crate::provider_transport::auth::resolve_local_standard_auth(&transport)
+                    .or(oauth_auth)
+            }
+            "gemini:generate_content"
+            | "gemini:embedding"
+            | "gemini:interactions"
+            | "gemini:decisions" => state.resolve_local_gemini_auth(&transport).or(oauth_auth),
+            _ => None,
         }
-        _ => None,
     };
     let (auth_header, auth_value) = match auth {
         Some((auth_header, auth_value)) => (Some(auth_header), Some(auth_value)),
@@ -3843,7 +4286,7 @@ async fn provider_query_execute_standard_test_candidate(
             upstream_is_stream,
             request_query: parts.uri.query(),
             kiro_api_region: None,
-            api_operation: None,
+            api_operation,
         },
         Some(&provider_request_body),
     );
@@ -3854,7 +4297,16 @@ async fn provider_query_execute_standard_test_candidate(
         ));
     };
 
-    let mut request_headers = match provider_api_format {
+    let mut request_headers = match normalized_provider_api_format.as_str() {
+        "claude:messages" if is_claude_code => {
+            crate::provider_transport::claude_code::build_claude_code_passthrough_headers(
+                &parts.headers,
+                auth_header.as_deref().unwrap_or_default(),
+                auth_value.as_deref().unwrap_or_default(),
+                &BTreeMap::new(),
+                upstream_is_stream,
+            )
+        }
         "claude:messages" => crate::provider_transport::auth::build_claude_passthrough_headers(
             &parts.headers,
             auth_header.as_deref().unwrap_or_default(),
@@ -3959,6 +4411,22 @@ async fn provider_query_execute_standard_test_candidate(
         provider_api_format,
         &mut request_headers,
     );
+    if normalized_provider_api_format == "claude:messages" {
+        if is_claude_code {
+            let profile = crate::provider_transport::claude_code::current_claude_code_transport_identity_profile();
+            crate::provider_transport::claude_code::finalize_claude_code_request_identity(
+                &mut request_headers,
+                &mut provider_request_body,
+                &profile,
+                api_operation,
+            );
+        } else {
+            crate::provider_transport::auth::sanitize_claude_request_body_for_anthropic_version(
+                &mut provider_request_body,
+                &request_headers,
+            );
+        }
+    }
     if !uses_vertex_query_auth {
         if let (Some(auth_header), Some(auth_value)) =
             (auth_header.as_deref(), auth_value.as_deref())
@@ -4190,11 +4658,28 @@ async fn provider_query_execute_windsurf_test_candidate(
         timeouts: state.resolve_transport_execution_timeouts(&transport),
     };
 
-    let result = state
+    let result = match state
         .execute_execution_runtime_sync_plan(Some(trace_id), &plan)
-        .await?;
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            return Ok(ProviderQueryExecutionOutcome {
+                status: "failed",
+                skip_reason: None,
+                error_message: Some(format!("model test execution failed: {err:?}")),
+                status_code: None,
+                latency_ms: None,
+                request_url,
+                request_headers,
+                request_body: provider_request_body,
+                response_headers: BTreeMap::new(),
+                response_body: None,
+            });
+        }
+    };
     let response_body = if result.status_code < 400 {
-        provider_query_finalize_windsurf_result(
+        match provider_query_finalize_windsurf_result(
             route_path,
             trace_id,
             request_model,
@@ -4202,7 +4687,11 @@ async fn provider_query_execute_windsurf_test_candidate(
             &request_body,
             &result,
         )
-        .await?
+        .await
+        {
+            Ok(Some(finalized)) => Some(finalized),
+            Ok(None) | Err(_) => result.body.as_ref().and_then(|body| body.json_body.clone()),
+        }
     } else {
         result.body.as_ref().and_then(|body| body.json_body.clone())
     };
@@ -4230,6 +4719,1202 @@ async fn provider_query_execute_windsurf_test_candidate(
         request_url,
         request_headers,
         request_body: provider_request_body,
+        response_headers: result.headers,
+        response_body,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn provider_query_execute_antigravity_v1internal_rpc_test_candidate(
+    state: &AdminAppState<'_>,
+    provider: &StoredProviderCatalogProvider,
+    candidate: &ProviderQueryTestCandidate,
+    transport: &mut AdminGatewayProviderTransportSnapshot,
+    payload: &Value,
+    route_path: &str,
+    trace_id: &str,
+    test_mode: &str,
+) -> Result<ProviderQueryExecutionOutcome, GatewayError> {
+    let normalized_mode = test_mode.trim().to_ascii_lowercase();
+    let rpc_path = match normalized_mode.as_str() {
+        "load_code_assist" => "/v1internal:loadCodeAssist",
+        "fetch_available_models" => "/v1internal:fetchAvailableModels",
+        "retrieve_user_quota" => "/v1internal:retrieveUserQuota",
+        _ => {
+            return Ok(provider_query_skipped_execution_outcome(
+                Value::Null,
+                format!("Unsupported Antigravity test_mode {test_mode}"),
+            ));
+        }
+    };
+
+    let Some((auth_header, auth_value)) = state.resolve_local_oauth_header_auth(transport).await?
+    else {
+        return Ok(provider_query_skipped_execution_outcome(
+            Value::Null,
+            "Provider auth is unavailable for antigravity",
+        ));
+    };
+
+    let identity = match state.resolve_local_antigravity_identity_headers(transport) {
+        Some(identity) => Some(identity),
+        None => state
+            .app()
+            .hydrate_antigravity_project_metadata_for_transport(transport)
+            .await
+            .and_then(|hydrated| {
+                let identity = state.resolve_local_antigravity_identity_headers(&hydrated);
+                *transport = hydrated;
+                identity
+            }),
+    };
+    let (project_id, extra_headers) = match identity {
+        Some((project_id, headers)) => (Some(project_id), headers),
+        None if normalized_mode == "load_code_assist" => (None, BTreeMap::new()),
+        None => {
+            return Ok(provider_query_skipped_execution_outcome(
+                Value::Null,
+                "Antigravity project_id is unavailable for v1internal RPC test",
+            ));
+        }
+    };
+
+    let provider_request_body = provider_query_extract_request_body(payload).unwrap_or_else(|| {
+        if normalized_mode == "load_code_assist" {
+            json!({
+                "metadata": {
+                    "ideType": "IDE_UNSPECIFIED",
+                    "platform": "PLATFORM_UNSPECIFIED",
+                    "pluginType": "GEMINI",
+                }
+            })
+        } else {
+            json!({
+                "project": project_id.clone().unwrap_or_default(),
+            })
+        }
+    });
+
+    let Some(request_url) = crate::provider_transport::url::build_passthrough_path_url(
+        &transport.endpoint.base_url,
+        rpc_path,
+        None,
+        &[],
+    ) else {
+        return Ok(provider_query_skipped_execution_outcome(
+            provider_request_body,
+            "Provider request URL is unavailable for antigravity RPC",
+        ));
+    };
+
+    let incoming_request_headers = provider_query_extract_request_headers(payload);
+    let mut synthetic_request = http::Request::builder()
+        .uri(route_path)
+        .body(())
+        .map_err(|err| GatewayError::Internal(err.to_string()))?;
+    *synthetic_request.headers_mut() = incoming_request_headers;
+    let (parts, _) = synthetic_request.into_parts();
+
+    let mut request_headers = state.build_passthrough_headers_with_auth(
+        &parts.headers,
+        &auth_header,
+        &auth_value,
+        &extra_headers,
+    );
+    request_headers
+        .entry("content-type".to_string())
+        .or_insert_with(|| "application/json".to_string());
+    crate::provider_transport::ensure_upstream_auth_header(
+        &mut request_headers,
+        &auth_header,
+        &auth_value,
+    );
+
+    let plan = ExecutionPlan {
+        request_id: trace_id.to_string(),
+        candidate_id: Some(format!("provider-query-{}", candidate.key.id)),
+        provider_name: Some(provider.name.clone()),
+        provider_id: provider.id.clone(),
+        endpoint_id: candidate.endpoint.id.clone(),
+        key_id: candidate.key.id.clone(),
+        method: "POST".to_string(),
+        url: request_url.clone(),
+        headers: request_headers.clone(),
+        content_type: Some("application/json".to_string()),
+        content_encoding: None,
+        body: RequestBody::from_json(provider_request_body.clone()),
+        stream: false,
+        client_api_format: "gemini:generate_content".to_string(),
+        provider_api_format: candidate.endpoint.api_format.clone(),
+        model_name: Some(normalized_mode),
+        proxy: state
+            .resolve_transport_proxy_snapshot_with_tunnel_affinity(transport)
+            .await,
+        transport_profile: state.resolve_transport_profile(transport),
+        timeouts: state.resolve_transport_execution_timeouts(transport),
+    };
+
+    let result = match state
+        .execute_execution_runtime_sync_plan(Some(trace_id), &plan)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            return Ok(ProviderQueryExecutionOutcome {
+                status: "failed",
+                skip_reason: None,
+                error_message: Some(format!("model test execution failed: {err:?}")),
+                status_code: None,
+                latency_ms: None,
+                request_url,
+                request_headers,
+                request_body: provider_request_body,
+                response_headers: BTreeMap::new(),
+                response_body: None,
+            });
+        }
+    };
+    let response_body = provider_query_execution_json_body(&result);
+    let missing_success_body = result.status_code < 400 && response_body.is_none();
+    let did_fail = result.status_code >= 400 || missing_success_body;
+    let error_message = if did_fail {
+        provider_query_extract_error_message(&result).or_else(|| {
+            missing_success_body.then(|| {
+                format!(
+                    "Provider returned HTTP {} without a model-test response body",
+                    result.status_code
+                )
+            })
+        })
+    } else {
+        None
+    };
+
+    Ok(ProviderQueryExecutionOutcome {
+        status: if did_fail { "failed" } else { "success" },
+        skip_reason: None,
+        error_message,
+        status_code: Some(result.status_code),
+        latency_ms: result.telemetry.as_ref().and_then(|value| value.elapsed_ms),
+        request_url,
+        request_headers,
+        request_body: provider_request_body,
+        response_headers: result.headers,
+        response_body,
+    })
+}
+
+async fn provider_query_execute_websocket_probe(
+    state: &AdminAppState<'_>,
+    transport: &AdminGatewayProviderTransportSnapshot,
+    request_url: String,
+    request_headers: BTreeMap<String, String>,
+    request_body: Value,
+    initial_frame: Option<&Value>,
+    terminal_event_types: &[&str],
+) -> ProviderQueryExecutionOutcome {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::time::{Duration, Instant};
+    use wreq::ws::message::Message as WreqWsMessage;
+
+    let ws_url = match crate::handlers::proxy::websocket::transport::websocket_upstream_url(
+        &request_url,
+        "invalid_websocket_url",
+    ) {
+        Ok(url) => url,
+        Err(code) => {
+            return ProviderQueryExecutionOutcome {
+                status: "failed",
+                skip_reason: None,
+                error_message: Some(format!("WebSocket probe failed: {code}")),
+                status_code: None,
+                latency_ms: None,
+                request_url,
+                request_headers,
+                request_body,
+                response_headers: BTreeMap::new(),
+                response_body: None,
+            };
+        }
+    };
+    let ws_headers = match crate::handlers::proxy::websocket::transport::websocket_handshake_headers(
+        &request_headers,
+        "invalid_websocket_headers",
+    ) {
+        Ok(headers) => headers,
+        Err(code) => {
+            return ProviderQueryExecutionOutcome {
+                status: "failed",
+                skip_reason: None,
+                error_message: Some(format!("WebSocket probe failed: {code}")),
+                status_code: None,
+                latency_ms: None,
+                request_url: ws_url.to_string(),
+                request_headers,
+                request_body,
+                response_headers: BTreeMap::new(),
+                response_body: None,
+            };
+        }
+    };
+
+    let proxy = state
+        .resolve_transport_proxy_snapshot_with_tunnel_affinity(transport)
+        .await;
+    let transport_profile = state.resolve_transport_profile(transport);
+    let timeouts = state.resolve_transport_execution_timeouts(transport);
+
+    let client = if let Some(profile) = transport_profile.as_ref() {
+        crate::execution_runtime::transport::build_browser_wreq_client(
+            timeouts.as_ref(),
+            proxy.as_ref(),
+            profile,
+            crate::execution_runtime::transport::ExecutionTransportControls::default(),
+            false,
+        )
+        .map_err(|err| err.to_string())
+    } else {
+        let mut builder = wreq::Client::builder().no_proxy();
+        if let Some(connect_ms) = timeouts.as_ref().and_then(|t| t.connect_ms) {
+            builder = builder.connect_timeout(Duration::from_millis(connect_ms));
+        }
+        let proxy_url = proxy
+            .as_ref()
+            .filter(|p| p.enabled != Some(false))
+            .and_then(|p| p.url.as_deref())
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .and_then(|u| {
+                crate::execution_runtime::transport::normalize_execution_proxy_url(u).ok()
+            });
+        if let Some(proxy_url) = proxy_url {
+            match wreq::Proxy::all(&proxy_url) {
+                Ok(p) => {
+                    builder = builder.proxy(p);
+                }
+                Err(err) => {
+                    return ProviderQueryExecutionOutcome {
+                        status: "failed",
+                        skip_reason: None,
+                        error_message: Some(format!("WebSocket proxy error: {err}")),
+                        status_code: None,
+                        latency_ms: None,
+                        request_url: ws_url.to_string(),
+                        request_headers,
+                        request_body,
+                        response_headers: BTreeMap::new(),
+                        response_body: None,
+                    };
+                }
+            }
+        } else {
+            builder =
+                builder.dns_resolver(crate::execution_runtime::transport::ExecutionSafeDnsResolver);
+        }
+        builder.build().map_err(|err| err.to_string())
+    };
+    let client = match client {
+        Ok(client) => client,
+        Err(err) => {
+            return ProviderQueryExecutionOutcome {
+                status: "failed",
+                skip_reason: None,
+                error_message: Some(format!("WebSocket client build failed: {err}")),
+                status_code: None,
+                latency_ms: None,
+                request_url: ws_url.to_string(),
+                request_headers,
+                request_body,
+                response_headers: BTreeMap::new(),
+                response_body: None,
+            };
+        }
+    };
+
+    let started = Instant::now();
+    let handshake = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.websocket(ws_url.as_str()).headers(ws_headers).send(),
+    )
+    .await;
+    let response = match handshake {
+        Ok(Ok(response)) => response,
+        Ok(Err(err)) => {
+            return ProviderQueryExecutionOutcome {
+                status: "failed",
+                skip_reason: None,
+                error_message: Some(format!("WebSocket handshake failed: {err}")),
+                status_code: None,
+                latency_ms: Some(started.elapsed().as_millis() as u64),
+                request_url: ws_url.to_string(),
+                request_headers,
+                request_body,
+                response_headers: BTreeMap::new(),
+                response_body: None,
+            };
+        }
+        Err(_) => {
+            return ProviderQueryExecutionOutcome {
+                status: "failed",
+                skip_reason: None,
+                error_message: Some("WebSocket handshake timed out".to_string()),
+                status_code: Some(504),
+                latency_ms: Some(started.elapsed().as_millis() as u64),
+                request_url: ws_url.to_string(),
+                request_headers,
+                request_body,
+                response_headers: BTreeMap::new(),
+                response_body: None,
+            };
+        }
+    };
+
+    let status_code = response.status().as_u16();
+    let response_headers = response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|val| (name.as_str().to_ascii_lowercase(), val.to_string()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    if status_code != 101 {
+        return ProviderQueryExecutionOutcome {
+            status: "failed",
+            skip_reason: None,
+            error_message: Some(format!(
+                "WebSocket upgrade rejected with HTTP {status_code}"
+            )),
+            status_code: Some(status_code),
+            latency_ms: Some(started.elapsed().as_millis() as u64),
+            request_url: ws_url.to_string(),
+            request_headers,
+            request_body,
+            response_headers,
+            response_body: None,
+        };
+    }
+
+    let mut socket = match response.into_websocket().await {
+        Ok(socket) => socket,
+        Err(err) => {
+            return ProviderQueryExecutionOutcome {
+                status: "failed",
+                skip_reason: None,
+                error_message: Some(format!("WebSocket upgrade failed: {err}")),
+                status_code: Some(status_code),
+                latency_ms: Some(started.elapsed().as_millis() as u64),
+                request_url: ws_url.to_string(),
+                request_headers,
+                request_body,
+                response_headers,
+                response_body: None,
+            };
+        }
+    };
+
+    if let Some(frame) = initial_frame {
+        if let Err(err) = socket
+            .send(WreqWsMessage::Text(frame.to_string().into()))
+            .await
+        {
+            return ProviderQueryExecutionOutcome {
+                status: "failed",
+                skip_reason: None,
+                error_message: Some(format!("WebSocket send failed: {err}")),
+                status_code: Some(status_code),
+                latency_ms: Some(started.elapsed().as_millis() as u64),
+                request_url: ws_url.to_string(),
+                request_headers,
+                request_body,
+                response_headers,
+                response_body: None,
+            };
+        }
+    }
+
+    let mut events = Vec::new();
+    let mut error_event: Option<Value> = None;
+    let mut final_response: Option<Value> = None;
+    let read_deadline = Instant::now() + Duration::from_secs(12);
+    for _ in 0..32 {
+        let Some(remaining) = read_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let next = match tokio::time::timeout(remaining.min(Duration::from_secs(5)), socket.next())
+            .await
+        {
+            Ok(Some(Ok(msg))) => msg,
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+        };
+        match next {
+            WreqWsMessage::Text(text) => {
+                if let Ok(parsed) = serde_json::from_str::<Value>(text.as_str()) {
+                    let event_type = parsed
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if let Some(resp) = parsed.get("response").filter(|v| v.is_object()) {
+                        final_response = Some(resp.clone());
+                    }
+                    events.push(parsed.clone());
+                    if matches!(event_type.as_str(), "error" | "response.failed") {
+                        error_event = Some(parsed);
+                        break;
+                    }
+                    if terminal_event_types
+                        .iter()
+                        .any(|terminal| *terminal == event_type)
+                    {
+                        break;
+                    }
+                }
+            }
+            WreqWsMessage::Close(_) => break,
+            WreqWsMessage::Ping(data) => {
+                let _ = socket.send(WreqWsMessage::Pong(data)).await;
+            }
+            _ => {}
+        }
+    }
+    let _ = socket.send(WreqWsMessage::Close(None)).await;
+
+    let latency_ms = Some(started.elapsed().as_millis() as u64);
+    if let Some(err_val) = error_event {
+        return ProviderQueryExecutionOutcome {
+            status: "failed",
+            skip_reason: None,
+            error_message: Some("WebSocket upstream returned error event".to_string()),
+            status_code: Some(400),
+            latency_ms,
+            request_url: ws_url.to_string(),
+            request_headers,
+            request_body,
+            response_headers,
+            response_body: Some(err_val),
+        };
+    }
+
+    let last_event = events.last().cloned().unwrap_or(Value::Null);
+    let mut payload_body = json!({
+        "websocket": true,
+        "status": 101,
+        "event_count": events.len(),
+        "events": events,
+        "last_event": last_event,
+    });
+    if let Some(resp) = final_response {
+        if let Some(obj) = payload_body.as_object_mut() {
+            obj.insert("response".to_string(), resp);
+        }
+    }
+
+    ProviderQueryExecutionOutcome {
+        status: "success",
+        skip_reason: None,
+        error_message: None,
+        status_code: Some(101),
+        latency_ms,
+        request_url: ws_url.to_string(),
+        request_headers,
+        request_body,
+        response_headers,
+        response_body: Some(payload_body),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn provider_query_execute_responses_websocket_test_candidate(
+    state: &AdminAppState<'_>,
+    _provider: &StoredProviderCatalogProvider,
+    candidate: &ProviderQueryTestCandidate,
+    transport: &AdminGatewayProviderTransportSnapshot,
+    payload: &Value,
+    route_path: &str,
+    trace_id: &str,
+    original_request_body: Value,
+) -> Result<ProviderQueryExecutionOutcome, GatewayError> {
+    let provider_api_format = candidate.endpoint.api_format.as_str();
+    let request_model =
+        provider_query_request_body_model(&original_request_body, &candidate.effective_model);
+    let oauth_auth = state.resolve_local_oauth_header_auth(transport).await?;
+    let Some((auth_header, auth_value)) =
+        crate::provider_transport::auth::resolve_local_openai_bearer_auth(transport).or(oauth_auth)
+    else {
+        return Ok(provider_query_skipped_execution_outcome(
+            original_request_body,
+            format!("Provider auth is unavailable for {provider_api_format}"),
+        ));
+    };
+
+    let incoming_request_headers = provider_query_extract_request_headers(payload);
+    let mut synthetic_request = http::Request::builder()
+        .uri(route_path)
+        .body(())
+        .map_err(|err| GatewayError::Internal(err.to_string()))?;
+    *synthetic_request.headers_mut() = incoming_request_headers;
+    let (parts, _) = synthetic_request.into_parts();
+
+    let Some(request_url) = crate::provider_transport::build_transport_request_url_for_request_body(
+        transport,
+        crate::provider_transport::TransportRequestUrlParams {
+            provider_api_format,
+            mapped_model: Some(request_model),
+            upstream_is_stream: true,
+            request_query: parts.uri.query(),
+            kiro_api_region: None,
+            api_operation: None,
+        },
+        Some(&original_request_body),
+    ) else {
+        return Ok(provider_query_skipped_execution_outcome(
+            original_request_body,
+            format!("Provider request URL is unavailable for {provider_api_format}"),
+        ));
+    };
+
+    let mut frame = original_request_body
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    frame.insert(
+        "type".to_string(),
+        Value::String("response.create".to_string()),
+    );
+    frame.insert(
+        "model".to_string(),
+        Value::String(request_model.to_string()),
+    );
+    if frame.get("input").is_none() {
+        let message = provider_query_extract_message(payload)
+            .unwrap_or_else(|| DEFAULT_PROVIDER_QUERY_TEST_MESSAGE.to_string());
+        frame.insert("input".to_string(), Value::String(message));
+    }
+    frame.remove("messages");
+    frame.remove("stream");
+    let frame_value = Value::Object(frame);
+
+    let mut request_headers =
+        crate::provider_transport::auth::build_complete_passthrough_headers_with_auth(
+            &parts.headers,
+            &auth_header,
+            &auth_value,
+            &BTreeMap::new(),
+            None,
+        );
+    crate::provider_transport::apply_local_auth_config_header_overrides(
+        &mut request_headers,
+        transport.key.decrypted_auth_config.as_deref(),
+    );
+    let protected_headers = [auth_header.as_str()];
+    if !crate::provider_transport::apply_local_header_rules_with_request_headers(
+        &mut request_headers,
+        transport.endpoint.header_rules.as_ref(),
+        &protected_headers,
+        &frame_value,
+        Some(&original_request_body),
+        Some(&parts.headers),
+    ) {
+        return Ok(ProviderQueryExecutionOutcome {
+            status: "failed",
+            skip_reason: None,
+            error_message: Some("provider request headers build failed".to_string()),
+            status_code: None,
+            latency_ms: None,
+            request_url,
+            request_headers,
+            request_body: frame_value,
+            response_headers: BTreeMap::new(),
+            response_body: None,
+        });
+    }
+    crate::ai_serving::apply_codex_openai_special_headers(
+        &mut request_headers,
+        &frame_value,
+        &parts.headers,
+        transport.provider.provider_type.as_str(),
+        provider_api_format,
+        Some(trace_id),
+        transport.key.decrypted_auth_config.as_deref(),
+    );
+    crate::provider_transport::ensure_upstream_auth_header(
+        &mut request_headers,
+        &auth_header,
+        &auth_value,
+    );
+
+    Ok(provider_query_execute_websocket_probe(
+        state,
+        transport,
+        request_url,
+        request_headers,
+        frame_value.clone(),
+        Some(&frame_value),
+        &["response.completed", "response.done", "response.incomplete"],
+    )
+    .await)
+}
+
+async fn provider_query_execute_realtime_or_live_test_candidate(
+    state: &AdminAppState<'_>,
+    provider: &StoredProviderCatalogProvider,
+    candidate: &ProviderQueryTestCandidate,
+    payload: &Value,
+    route_path: &str,
+    trace_id: &str,
+) -> Result<ProviderQueryExecutionOutcome, GatewayError> {
+    let Some(transport) = provider_query_read_test_transport(
+        state,
+        &provider.id,
+        &candidate.endpoint.id,
+        &candidate.key.id,
+        provider_query_extract_api_key_ids(payload).as_ref(),
+    )
+    .await?
+    else {
+        return Ok(provider_query_skipped_execution_outcome(
+            Value::Null,
+            "Provider transport snapshot is unavailable",
+        ));
+    };
+    let provider_api_format = candidate.endpoint.api_format.as_str();
+    let normalized_format = provider_query_normalize_api_format_alias(provider_api_format);
+    let custom_request_body = provider_query_extract_request_body(payload);
+    let preview_body = custom_request_body.clone().unwrap_or_else(|| {
+        json!({
+            "model": candidate.effective_model,
+            "protocol": normalized_format,
+        })
+    });
+    if !provider_query_transport_supports_model_test_execution(
+        state,
+        &transport,
+        provider_api_format,
+    ) {
+        return Ok(provider_query_skipped_execution_outcome(
+            preview_body,
+            provider_query_standard_test_unsupported_reason(&transport, provider_api_format),
+        ));
+    }
+
+    let oauth_auth = state.resolve_local_oauth_header_auth(&transport).await?;
+    let Some((auth_header, auth_value)) =
+        crate::provider_transport::auth::resolve_local_openai_bearer_auth(&transport)
+            .or(oauth_auth)
+    else {
+        return Ok(provider_query_skipped_execution_outcome(
+            preview_body,
+            format!("Provider auth is unavailable for {provider_api_format}"),
+        ));
+    };
+
+    let incoming_request_headers = provider_query_extract_request_headers(payload);
+    let mut synthetic_request = http::Request::builder()
+        .uri(route_path)
+        .body(())
+        .map_err(|err| GatewayError::Internal(err.to_string()))?;
+    *synthetic_request.headers_mut() = incoming_request_headers;
+    let (parts, _) = synthetic_request.into_parts();
+
+    let Some(request_url) = crate::provider_transport::build_transport_request_url_for_request_body(
+        &transport,
+        crate::provider_transport::TransportRequestUrlParams {
+            provider_api_format,
+            mapped_model: Some(&candidate.effective_model),
+            upstream_is_stream: true,
+            request_query: parts.uri.query(),
+            kiro_api_region: None,
+            api_operation: None,
+        },
+        None,
+    ) else {
+        return Ok(provider_query_skipped_execution_outcome(
+            preview_body,
+            format!("Provider request URL is unavailable for {provider_api_format}"),
+        ));
+    };
+
+    let mut request_headers =
+        crate::provider_transport::auth::build_complete_passthrough_headers_with_auth(
+            &parts.headers,
+            &auth_header,
+            &auth_value,
+            &BTreeMap::new(),
+            None,
+        );
+    crate::provider_transport::apply_local_auth_config_header_overrides(
+        &mut request_headers,
+        transport.key.decrypted_auth_config.as_deref(),
+    );
+    let protected_headers = [auth_header.as_str()];
+    if !crate::provider_transport::apply_local_header_rules_with_request_headers(
+        &mut request_headers,
+        transport.endpoint.header_rules.as_ref(),
+        &protected_headers,
+        &preview_body,
+        Some(&preview_body),
+        Some(&parts.headers),
+    ) {
+        return Ok(ProviderQueryExecutionOutcome {
+            status: "failed",
+            skip_reason: None,
+            error_message: Some("provider request headers build failed".to_string()),
+            status_code: None,
+            latency_ms: None,
+            request_url,
+            request_headers,
+            request_body: preview_body,
+            response_headers: BTreeMap::new(),
+            response_body: None,
+        });
+    }
+    if normalized_format == "codex:live" {
+        crate::ai_serving::apply_codex_openai_special_headers(
+            &mut request_headers,
+            &preview_body,
+            &parts.headers,
+            transport.provider.provider_type.as_str(),
+            provider_api_format,
+            Some(trace_id),
+            transport.key.decrypted_auth_config.as_deref(),
+        );
+    }
+    crate::provider_transport::ensure_upstream_auth_header(
+        &mut request_headers,
+        &auth_header,
+        &auth_value,
+    );
+
+    Ok(provider_query_execute_websocket_probe(
+        state,
+        &transport,
+        request_url,
+        request_headers,
+        preview_body,
+        custom_request_body.as_ref(),
+        &[
+            "session.created",
+            "session.updated",
+            "response.done",
+            "response.completed",
+        ],
+    )
+    .await)
+}
+
+async fn provider_query_execute_video_test_candidate(
+    state: &AdminAppState<'_>,
+    provider: &StoredProviderCatalogProvider,
+    candidate: &ProviderQueryTestCandidate,
+    payload: &Value,
+    route_path: &str,
+    trace_id: &str,
+    family: crate::provider_transport::ProviderVideoCreateFamily,
+) -> Result<ProviderQueryExecutionOutcome, GatewayError> {
+    let Some(transport) = provider_query_read_test_transport(
+        state,
+        &provider.id,
+        &candidate.endpoint.id,
+        &candidate.key.id,
+        provider_query_extract_api_key_ids(payload).as_ref(),
+    )
+    .await?
+    else {
+        return Ok(provider_query_skipped_execution_outcome(
+            Value::Null,
+            "Provider transport snapshot is unavailable",
+        ));
+    };
+    let provider_api_format = candidate.endpoint.api_format.as_str();
+    let canonical_format = match family {
+        crate::provider_transport::ProviderVideoCreateFamily::OpenAi => "openai:video",
+        crate::provider_transport::ProviderVideoCreateFamily::Gemini => "gemini:video",
+    };
+    let request_body = provider_query_build_test_request_body_for_api_format(
+        payload,
+        &candidate.effective_model,
+        route_path,
+        canonical_format,
+    );
+    if !provider_query_transport_supports_model_test_execution(
+        state,
+        &transport,
+        provider_api_format,
+    ) {
+        return Ok(provider_query_skipped_execution_outcome(
+            request_body,
+            provider_query_standard_test_unsupported_reason(&transport, provider_api_format),
+        ));
+    }
+
+    let uses_vertex_query_auth = family
+        == crate::provider_transport::ProviderVideoCreateFamily::Gemini
+        && crate::provider_transport::uses_vertex_api_key_query_auth(
+            &transport,
+            provider_api_format,
+        );
+    let oauth_auth = state.resolve_local_oauth_header_auth(&transport).await?;
+    let auth = if uses_vertex_query_auth {
+        oauth_auth
+    } else {
+        crate::provider_transport::resolve_video_create_auth(&transport, family).or(oauth_auth)
+    };
+    let (auth_header, auth_value) = match auth {
+        Some((header, value)) => (header, value),
+        None if uses_vertex_query_auth => (String::new(), String::new()),
+        None => {
+            return Ok(provider_query_skipped_execution_outcome(
+                request_body,
+                format!("Provider auth is unavailable for {provider_api_format}"),
+            ));
+        }
+    };
+
+    let incoming_request_headers = provider_query_extract_request_headers(payload);
+    let mut synthetic_request = http::Request::builder()
+        .uri(route_path)
+        .body(())
+        .map_err(|err| GatewayError::Internal(err.to_string()))?;
+    *synthetic_request.headers_mut() = incoming_request_headers;
+    let (parts, _) = synthetic_request.into_parts();
+
+    let virtual_request_path = match family {
+        crate::provider_transport::ProviderVideoCreateFamily::OpenAi => "/v1/videos",
+        crate::provider_transport::ProviderVideoCreateFamily::Gemini => {
+            "/v1beta/models/veo:predictLongRunning"
+        }
+    };
+    let Some(request_url) = crate::provider_transport::build_video_create_upstream_url(
+        &transport,
+        virtual_request_path,
+        parts.uri.query(),
+        &candidate.effective_model,
+        family,
+    ) else {
+        return Ok(provider_query_skipped_execution_outcome(
+            request_body,
+            format!("Provider request URL is unavailable for {provider_api_format}"),
+        ));
+    };
+
+    let Some(provider_request_body) = crate::provider_transport::build_video_create_request_body(
+        &request_body,
+        family,
+        &candidate.effective_model,
+        transport.endpoint.body_rules.as_ref(),
+        Some(&parts.headers),
+    ) else {
+        return Ok(provider_query_skipped_execution_outcome(
+            request_body,
+            format!("Provider request body rules rejected {provider_api_format}"),
+        ));
+    };
+
+    let Some(mut request_headers) = crate::provider_transport::build_video_create_headers(
+        crate::provider_transport::ProviderVideoCreateHeadersInput {
+            transport: &transport,
+            headers: &parts.headers,
+            auth_header: &auth_header,
+            auth_value: &auth_value,
+            header_rules: transport.endpoint.header_rules.as_ref(),
+            provider_request_body: &provider_request_body,
+            original_request_body: &request_body,
+        },
+    ) else {
+        return Ok(ProviderQueryExecutionOutcome {
+            status: "failed",
+            skip_reason: None,
+            error_message: Some("provider request headers build failed".to_string()),
+            status_code: None,
+            latency_ms: None,
+            request_url,
+            request_headers: BTreeMap::new(),
+            request_body: provider_request_body,
+            response_headers: BTreeMap::new(),
+            response_body: None,
+        });
+    };
+    if uses_vertex_query_auth {
+        request_headers.remove("x-goog-api-key");
+    } else if !auth_header.is_empty() && !auth_value.is_empty() {
+        crate::provider_transport::ensure_upstream_auth_header(
+            &mut request_headers,
+            &auth_header,
+            &auth_value,
+        );
+    }
+
+    let plan = ExecutionPlan {
+        request_id: trace_id.to_string(),
+        candidate_id: Some(format!("provider-query-{}", candidate.key.id)),
+        provider_name: Some(provider.name.clone()),
+        provider_id: provider.id.clone(),
+        endpoint_id: candidate.endpoint.id.clone(),
+        key_id: candidate.key.id.clone(),
+        method: "POST".to_string(),
+        url: request_url.clone(),
+        headers: request_headers.clone(),
+        content_type: Some("application/json".to_string()),
+        content_encoding: None,
+        body: RequestBody::from_json(provider_request_body.clone()),
+        stream: false,
+        client_api_format: canonical_format.to_string(),
+        provider_api_format: candidate.endpoint.api_format.clone(),
+        model_name: Some(candidate.effective_model.clone()),
+        proxy: state
+            .resolve_transport_proxy_snapshot_with_tunnel_affinity(&transport)
+            .await,
+        transport_profile: state.resolve_transport_profile(&transport),
+        timeouts: state.resolve_transport_execution_timeouts(&transport),
+    };
+
+    let result = match state
+        .execute_execution_runtime_sync_plan(Some(trace_id), &plan)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            return Ok(ProviderQueryExecutionOutcome {
+                status: "failed",
+                skip_reason: None,
+                error_message: Some(format!("model test execution failed: {err:?}")),
+                status_code: None,
+                latency_ms: None,
+                request_url,
+                request_headers,
+                request_body: provider_request_body,
+                response_headers: BTreeMap::new(),
+                response_body: None,
+            });
+        }
+    };
+    let response_body = provider_query_execution_json_body(&result);
+    let missing_success_body = result.status_code < 400 && response_body.is_none();
+    let did_fail = result.status_code >= 400 || missing_success_body;
+    let error_message = if did_fail {
+        provider_query_extract_error_message(&result).or_else(|| {
+            missing_success_body.then(|| {
+                format!(
+                    "Provider returned HTTP {} without a model-test response body",
+                    result.status_code
+                )
+            })
+        })
+    } else {
+        None
+    };
+
+    Ok(ProviderQueryExecutionOutcome {
+        status: if did_fail { "failed" } else { "success" },
+        skip_reason: None,
+        error_message,
+        status_code: Some(result.status_code),
+        latency_ms: result.telemetry.as_ref().and_then(|value| value.elapsed_ms),
+        request_url,
+        request_headers,
+        request_body: provider_request_body,
+        response_headers: result.headers,
+        response_body,
+    })
+}
+
+async fn provider_query_execute_gemini_files_test_candidate(
+    state: &AdminAppState<'_>,
+    provider: &StoredProviderCatalogProvider,
+    candidate: &ProviderQueryTestCandidate,
+    payload: &Value,
+    route_path: &str,
+    trace_id: &str,
+) -> Result<ProviderQueryExecutionOutcome, GatewayError> {
+    let Some(transport) = provider_query_read_test_transport(
+        state,
+        &provider.id,
+        &candidate.endpoint.id,
+        &candidate.key.id,
+        provider_query_extract_api_key_ids(payload).as_ref(),
+    )
+    .await?
+    else {
+        return Ok(provider_query_skipped_execution_outcome(
+            Value::Null,
+            "Provider transport snapshot is unavailable",
+        ));
+    };
+    let provider_api_format = candidate.endpoint.api_format.as_str();
+    let is_upload = provider_query_test_mode_kind(payload).eq_ignore_ascii_case("upload");
+    let request_preview = if is_upload {
+        json!({
+            "action": "upload",
+            "content_type": "text/plain",
+            "filename": "aether-model-test.txt",
+        })
+    } else {
+        json!({
+            "action": "list",
+            "pageSize": 5,
+        })
+    };
+    if !provider_query_transport_supports_model_test_execution(
+        state,
+        &transport,
+        provider_api_format,
+    ) {
+        return Ok(provider_query_skipped_execution_outcome(
+            request_preview,
+            provider_query_standard_test_unsupported_reason(&transport, provider_api_format),
+        ));
+    }
+
+    let oauth_auth = state.resolve_local_oauth_header_auth(&transport).await?;
+    let Some((auth_header, auth_value)) =
+        crate::provider_transport::resolve_gemini_files_auth(&transport).or(oauth_auth)
+    else {
+        return Ok(provider_query_skipped_execution_outcome(
+            request_preview,
+            format!("Provider auth is unavailable for {provider_api_format}"),
+        ));
+    };
+
+    let incoming_request_headers = provider_query_extract_request_headers(payload);
+    let mut synthetic_request = http::Request::builder()
+        .uri(route_path)
+        .body(())
+        .map_err(|err| GatewayError::Internal(err.to_string()))?;
+    *synthetic_request.headers_mut() = incoming_request_headers;
+    let (parts, _) = synthetic_request.into_parts();
+
+    let (method, req_path, req_query, body_b64, content_type) = if is_upload {
+        let upload_text = provider_query_extract_message(payload)
+            .unwrap_or_else(|| DEFAULT_PROVIDER_QUERY_TEST_MESSAGE.to_string());
+        (
+            "POST",
+            "/upload/v1beta/files",
+            Some("uploadType=media"),
+            Some(base64::engine::general_purpose::STANDARD.encode(upload_text.as_bytes())),
+            Some("text/plain".to_string()),
+        )
+    } else {
+        ("GET", "/v1beta/files", Some("pageSize=5"), None, None)
+    };
+    let Some(request_url) =
+        crate::provider_transport::build_gemini_files_upstream_url(&transport, req_path, req_query)
+    else {
+        return Ok(provider_query_skipped_execution_outcome(
+            request_preview,
+            format!("Provider request URL is unavailable for {provider_api_format}"),
+        ));
+    };
+
+    let Some(mut request_headers) = crate::provider_transport::build_gemini_files_headers(
+        crate::provider_transport::GeminiFilesHeadersInput {
+            headers: &parts.headers,
+            auth_header: &auth_header,
+            auth_value: &auth_value,
+            header_rules: transport.endpoint.header_rules.as_ref(),
+            provider_request_body: None,
+            provider_request_body_base64: body_b64.as_deref(),
+            original_request_body_json: &request_preview,
+            original_body_is_empty: !is_upload,
+        },
+    ) else {
+        return Ok(ProviderQueryExecutionOutcome {
+            status: "failed",
+            skip_reason: None,
+            error_message: Some("provider request headers build failed".to_string()),
+            status_code: None,
+            latency_ms: None,
+            request_url,
+            request_headers: BTreeMap::new(),
+            request_body: request_preview,
+            response_headers: BTreeMap::new(),
+            response_body: None,
+        });
+    };
+    if let Some(ct) = content_type.as_deref() {
+        request_headers.insert("content-type".to_string(), ct.to_string());
+    }
+    crate::provider_transport::ensure_upstream_auth_header(
+        &mut request_headers,
+        &auth_header,
+        &auth_value,
+    );
+
+    let plan = ExecutionPlan {
+        request_id: trace_id.to_string(),
+        candidate_id: Some(format!("provider-query-{}", candidate.key.id)),
+        provider_name: Some(provider.name.clone()),
+        provider_id: provider.id.clone(),
+        endpoint_id: candidate.endpoint.id.clone(),
+        key_id: candidate.key.id.clone(),
+        method: method.to_string(),
+        url: request_url.clone(),
+        headers: request_headers.clone(),
+        content_type,
+        content_encoding: None,
+        body: RequestBody {
+            json_body: None,
+            body_bytes_b64: body_b64,
+            body_ref: None,
+        },
+        stream: false,
+        client_api_format: "gemini:files".to_string(),
+        provider_api_format: candidate.endpoint.api_format.clone(),
+        model_name: Some(candidate.effective_model.clone()),
+        proxy: state
+            .resolve_transport_proxy_snapshot_with_tunnel_affinity(&transport)
+            .await,
+        transport_profile: state.resolve_transport_profile(&transport),
+        timeouts: state.resolve_transport_execution_timeouts(&transport),
+    };
+
+    let result = match state
+        .execute_execution_runtime_sync_plan(Some(trace_id), &plan)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            return Ok(ProviderQueryExecutionOutcome {
+                status: "failed",
+                skip_reason: None,
+                error_message: Some(format!("model test execution failed: {err:?}")),
+                status_code: None,
+                latency_ms: None,
+                request_url,
+                request_headers,
+                request_body: request_preview,
+                response_headers: BTreeMap::new(),
+                response_body: None,
+            });
+        }
+    };
+    let response_body = provider_query_execution_json_body(&result);
+    let missing_success_body = result.status_code < 400 && response_body.is_none();
+    let did_fail = result.status_code >= 400 || missing_success_body;
+    let error_message = if did_fail {
+        provider_query_extract_error_message(&result).or_else(|| {
+            missing_success_body.then(|| {
+                format!(
+                    "Provider returned HTTP {} without a model-test response body",
+                    result.status_code
+                )
+            })
+        })
+    } else {
+        None
+    };
+
+    Ok(ProviderQueryExecutionOutcome {
+        status: if did_fail { "failed" } else { "success" },
+        skip_reason: None,
+        error_message,
+        status_code: Some(result.status_code),
+        latency_ms: result.telemetry.as_ref().and_then(|value| value.elapsed_ms),
+        request_url,
+        request_headers,
+        request_body: request_preview,
         response_headers: result.headers,
         response_body,
     })
@@ -4371,6 +6056,44 @@ async fn build_admin_provider_query_kiro_failover_response(
                 }
                 Some(ProviderQueryTestAdapter::Grok) => {
                     provider_query_execute_grok_test_candidate(
+                        state, &provider, candidate, payload, route_path, &trace_id,
+                    )
+                    .await
+                }
+                Some(
+                    ProviderQueryTestAdapter::OpenAiRealtime | ProviderQueryTestAdapter::CodexLive,
+                ) => {
+                    provider_query_execute_realtime_or_live_test_candidate(
+                        state, &provider, candidate, payload, route_path, &trace_id,
+                    )
+                    .await
+                }
+                Some(ProviderQueryTestAdapter::OpenAiVideo) => {
+                    provider_query_execute_video_test_candidate(
+                        state,
+                        &provider,
+                        candidate,
+                        payload,
+                        route_path,
+                        &trace_id,
+                        crate::provider_transport::ProviderVideoCreateFamily::OpenAi,
+                    )
+                    .await
+                }
+                Some(ProviderQueryTestAdapter::GeminiVideo) => {
+                    provider_query_execute_video_test_candidate(
+                        state,
+                        &provider,
+                        candidate,
+                        payload,
+                        route_path,
+                        &trace_id,
+                        crate::provider_transport::ProviderVideoCreateFamily::Gemini,
+                    )
+                    .await
+                }
+                Some(ProviderQueryTestAdapter::GeminiFiles) => {
+                    provider_query_execute_gemini_files_test_candidate(
                         state, &provider, candidate, payload, route_path, &trace_id,
                     )
                     .await

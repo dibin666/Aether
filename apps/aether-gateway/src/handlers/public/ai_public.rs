@@ -33,9 +33,9 @@ const OPENAI_IMAGE_PROMPT_DETAIL: &str = "图片生成/编辑请求缺少 prompt
 const OPENAI_IMAGE_EDIT_INPUT_DETAIL: &str = "图片编辑请求至少需要 1 张输入图片";
 const OPENAI_IMAGE_PARTIAL_IMAGES_DETAIL: &str =
     "partial_images 仅支持 0-3，且必须配合 stream=true";
-const OPENAI_IMAGE_STYLE_DETAIL: &str = "当前 Codex 图片反代暂不支持 style 参数";
+const OPENAI_IMAGE_STYLE_DETAIL: &str = "当前 gpt-image 系列模型暂不支持 style 参数";
 const OPENAI_IMAGE_RESPONSE_FORMAT_DETAIL: &str = "response_format 仅支持 url 或 b64_json";
-const OPENAI_IMAGE_OUTPUT_FORMAT_DETAIL: &str = "output_format 仅支持 png、jpeg 或 webp";
+const OPENAI_IMAGE_OUTPUT_FORMAT_DETAIL: &str = "output_format 仅支持 png、jpeg、webp、gif 或 svg";
 const OPENAI_IMAGE_QUALITY_DETAIL: &str = "quality 仅支持 auto、low、medium、high、standard 或 hd";
 const OPENAI_IMAGE_BACKGROUND_DETAIL: &str = "background 仅支持 auto、opaque 或 transparent";
 const OPENAI_IMAGE_MODERATION_DETAIL: &str = "moderation 仅支持 auto 或 low";
@@ -128,7 +128,10 @@ pub(crate) fn ai_public_local_requires_buffered_body(
                         && decision.route_kind.as_deref() == Some("transcription")
                         && request_context.request_path == "/v1/audio/transcriptions")
                     || (decision.route_family.as_deref() == Some("antigravity")
-                        && decision.route_kind.as_deref() != Some("stream_generate_content")))
+                        && !matches!(
+                            decision.route_kind.as_deref(),
+                            Some("stream_generate_content" | "generate_content" | "count_tokens")
+                        )))
         })
 }
 
@@ -159,7 +162,8 @@ pub(crate) async fn maybe_build_local_ai_public_response(
     }
 
     if let Some(response) =
-        maybe_build_local_antigravity_v1internal_response(request_context, request_body)
+        maybe_build_local_antigravity_v1internal_response(state, request_context, request_body)
+            .await
     {
         return Some(response);
     }
@@ -180,8 +184,16 @@ async fn maybe_build_local_gemini_files_response(
 ) -> Option<Response<Body>> {
     if decision.route_family.as_deref() != Some("gemini")
         || decision.route_kind.as_deref() != Some("files")
-        || !request_context.request_path.starts_with("/v1beta/files")
+        || (!request_context.request_path.starts_with("/v1beta/files")
+            && !request_context.request_path.starts_with("/v1/files"))
     {
+        return None;
+    }
+
+    if matches!(
+        request_context.request_path.as_str(),
+        "/v1beta/files:register" | "/v1/files:register"
+    ) {
         return None;
     }
 
@@ -192,7 +204,10 @@ async fn maybe_build_local_gemini_files_response(
         ));
     };
 
-    if request_context.request_path == "/v1beta/files" {
+    if matches!(
+        request_context.request_path.as_str(),
+        "/v1beta/files" | "/v1/files"
+    ) {
         return Some(match request_context.request_method {
             http::Method::GET => {
                 build_local_gemini_files_list_response(state, request_context, user_id).await
@@ -382,11 +397,49 @@ async fn build_local_gemini_files_list_response(
             );
         }
     };
-    let files = mappings
-        .items
-        .iter()
-        .map(build_gemini_file_mapping_payload)
-        .collect::<Vec<_>>();
+    let mut files = Vec::with_capacity(mappings.items.len());
+    for mapping in &mappings.items {
+        let mut payload = build_gemini_file_mapping_payload(mapping);
+        let cache_key = format!("gemini_file_full_meta:{user_id}:{}", mapping.file_name);
+        if let Ok(Some(raw)) = state.cache_get_string(&cache_key).await {
+            if let Ok(Value::Object(cached_obj)) = serde_json::from_str::<Value>(&raw) {
+                if let Some(target_obj) = payload.as_object_mut() {
+                    for field in [
+                        "sizeBytes",
+                        "sha256Hash",
+                        "uri",
+                        "downloadUri",
+                        "videoMetadata",
+                        "state",
+                        "updateTime",
+                        "source",
+                        "mimeType",
+                        "displayName",
+                        "createTime",
+                        "expirationTime",
+                    ] {
+                        let should_insert = !target_obj.contains_key(field)
+                            || matches!(
+                                field,
+                                "state"
+                                    | "updateTime"
+                                    | "uri"
+                                    | "downloadUri"
+                                    | "sizeBytes"
+                                    | "sha256Hash"
+                                    | "videoMetadata"
+                            );
+                        if should_insert {
+                            if let Some(val) = cached_obj.get(field) {
+                                target_obj.insert(field.to_string(), val.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        files.push(payload);
+    }
     let next_offset = offset.saturating_add(files.len());
     let mut payload = json!({ "files": files });
     if next_offset < mappings.total {
@@ -418,7 +471,10 @@ fn build_gemini_file_mapping_payload(mapping: &StoredGeminiFileMapping) -> Value
 }
 
 fn normalize_gemini_file_request_path(path: &str) -> Option<String> {
-    let suffix = path.strip_prefix("/v1beta/files/")?.trim_matches('/');
+    let suffix = path
+        .strip_prefix("/v1beta/files/")
+        .or_else(|| path.strip_prefix("/v1/files/"))?
+        .trim_matches('/');
     let suffix = suffix.strip_suffix(":download").unwrap_or(suffix).trim();
     let suffix = suffix.strip_prefix("files/").unwrap_or(suffix).trim();
     if suffix.is_empty() || suffix.contains('/') {
@@ -564,7 +620,12 @@ fn maybe_build_local_openai_request_validation_response(
         ));
     }
 
-    if validation.style_present {
+    let style_rejected_for_model = validation.model.as_deref().is_some_and(|model| {
+        let lower = model.trim().to_ascii_lowercase();
+        let short = lower.rsplit('/').next().unwrap_or(lower.as_str());
+        short.starts_with("gpt-image-") || short == "chatgpt-image-latest"
+    });
+    if validation.style_present && style_rejected_for_model {
         return Some(build_ai_public_error_response(
             http::StatusCode::BAD_REQUEST,
             OPENAI_IMAGE_STYLE_DETAIL,
@@ -585,7 +646,7 @@ fn maybe_build_local_openai_request_validation_response(
     if validation
         .output_format
         .as_deref()
-        .is_some_and(|value| !matches!(value, "png" | "jpeg" | "jpg" | "webp"))
+        .is_some_and(|value| !matches!(value, "png" | "jpeg" | "jpg" | "webp" | "gif" | "svg"))
     {
         return Some(build_ai_public_error_response(
             http::StatusCode::BAD_REQUEST,
@@ -1282,9 +1343,13 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 fn maybe_build_local_ai_public_route_guard_response(
     request_context: &GatewayPublicRequestContext,
 ) -> Option<Response<Body>> {
-    if request_context.request_path == "/upload/v1beta/files"
-        && request_context.request_method != http::Method::POST
-    {
+    if matches!(
+        request_context.request_path.as_str(),
+        "/upload/v1beta/files" | "/upload/v1/files"
+    ) && !matches!(
+        request_context.request_method,
+        http::Method::POST | http::Method::PUT
+    ) {
         return Some(build_ai_public_error_response(
             http::StatusCode::METHOD_NOT_ALLOWED,
             AI_PUBLIC_METHOD_NOT_ALLOWED_DETAIL,
@@ -1348,7 +1413,8 @@ fn build_claude_invalid_request_response(detail: &'static str) -> Response<Body>
     (http::StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
-fn maybe_build_local_antigravity_v1internal_response(
+async fn maybe_build_local_antigravity_v1internal_response(
+    state: &AppState,
     request_context: &GatewayPublicRequestContext,
     request_body: Option<&Bytes>,
 ) -> Option<Response<Body>> {
@@ -1363,10 +1429,18 @@ fn maybe_build_local_antigravity_v1internal_response(
         "load_code_assist" => {
             Some(Json(build_antigravity_load_code_assist_payload()).into_response())
         }
-        "fetch_available_models" => {
-            Some(Json(build_antigravity_fetch_available_models_payload()).into_response())
-        }
-        "retrieve_user_quota_summary" => {
+        "onboard_user" => Some(
+            Json(json!({
+                "name": "operations/onboard-local",
+                "done": true,
+                "response": build_antigravity_load_code_assist_payload()
+            }))
+            .into_response(),
+        ),
+        "fetch_available_models" => Some(
+            Json(build_antigravity_fetch_available_models_payload(state).await).into_response(),
+        ),
+        "retrieve_user_quota" | "retrieve_user_quota_summary" => {
             Some(Json(build_antigravity_retrieve_user_quota_summary_payload()).into_response())
         }
         "fetch_user_info" => {
@@ -1499,16 +1573,21 @@ fn build_antigravity_default_user_settings_payload() -> Value {
     })
 }
 
-fn build_antigravity_fetch_available_models_payload() -> Value {
-    json!({
+async fn build_antigravity_fetch_available_models_payload(state: &AppState) -> Value {
+    let mut payload = json!({
         "models": {
             "gemini-pro-agent": antigravity_model_payload("gemini-pro-agent", "Gemini 3.1 Pro (High)"),
             "gemini-3.1-pro-low": antigravity_model_payload("gemini-3.1-pro-low", "Gemini 3.1 Pro (Low)"),
             "gemini-3-flash-agent": antigravity_model_payload("gemini-3-flash-agent", "Gemini 3.5 Flash (High)"),
             "gemini-3.5-flash-low": antigravity_model_payload("gemini-3.5-flash-low", "Gemini 3.5 Flash (Medium)"),
             "gemini-3.5-flash-extra-low": antigravity_model_payload("gemini-3.5-flash-extra-low", "Gemini 3.5 Flash (Low)"),
+            "gemini-3.5-pro": antigravity_model_payload("gemini-3.5-pro", "Gemini 3.5 Pro"),
+            "gemini-4-pro": antigravity_model_payload("gemini-4-pro", "Gemini 4 Pro"),
+            "gemini-4-flash": antigravity_model_payload("gemini-4-flash", "Gemini 4 Flash"),
             "claude-opus-4-6-thinking": antigravity_model_payload("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)"),
             "claude-sonnet-4-6": antigravity_model_payload("claude-sonnet-4-6", "Claude Sonnet 4.6 (Thinking)"),
+            "claude-opus-4-7": antigravity_model_payload("claude-opus-4-7", "Claude Opus 4.7"),
+            "claude-sonnet-4-7": antigravity_model_payload("claude-sonnet-4-7", "Claude Sonnet 4.7"),
             "gpt-oss-120b-medium": antigravity_model_payload("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
             "gemini-3.1-flash-lite": antigravity_model_payload("gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite"),
             "gemini-3-flash": antigravity_model_payload("gemini-3-flash", "Gemini 3 Flash"),
@@ -1564,7 +1643,38 @@ fn build_antigravity_fetch_available_models_payload() -> Value {
             "pro": ["gemini-3.1-pro-low"]
         },
         "webSearchModelIds": ["gemini-3.1-flash-lite"]
-    })
+    });
+    if let Ok(page) = state
+        .list_public_global_models(
+            &aether_data_contracts::repository::global_models::PublicGlobalModelQuery {
+                offset: 0,
+                limit: 200,
+                is_active: Some(true),
+                search: None,
+            },
+        )
+        .await
+    {
+        if let Some(models_obj) = payload.get_mut("models").and_then(Value::as_object_mut) {
+            for model in page.items {
+                let model_id = model.name.trim();
+                if model_id.is_empty() || models_obj.contains_key(model_id) {
+                    continue;
+                }
+                let display_name = model
+                    .display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(model_id);
+                models_obj.insert(
+                    model_id.to_string(),
+                    antigravity_model_payload(model_id, display_name),
+                );
+            }
+        }
+    }
+    payload
 }
 
 fn antigravity_model_payload(id: &str, display_name: &str) -> Value {
@@ -1716,6 +1826,24 @@ fn antigravity_model_payload(id: &str, display_name: &str) -> Value {
     payload
 }
 
+fn extract_gemini_video_operation_subpath(request_path: &str) -> Option<&str> {
+    let trimmed = request_path.trim();
+    if let Some(rest) = trimmed.strip_prefix("/v1beta/operations/") {
+        return (!rest.trim_matches('/').is_empty()).then_some(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix("/v1/operations/") {
+        return (!rest.trim_matches('/').is_empty()).then_some(rest);
+    }
+    for prefix in ["/v1beta/", "/v1/"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if rest.starts_with("models/") && rest.contains("/operations/") {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
 async fn maybe_build_local_gemini_video_operations_response(
     state: &AppState,
     request_context: &GatewayPublicRequestContext,
@@ -1727,10 +1855,14 @@ async fn maybe_build_local_gemini_video_operations_response(
         return None;
     }
 
-    if request_context.request_path == "/v1beta/operations" {
+    if matches!(
+        request_context.request_path.as_str(),
+        "/v1beta/operations" | "/v1/operations"
+    ) {
         return Some(match request_context.request_method {
             http::Method::GET => {
-                build_local_gemini_video_operations_list_response(state, decision).await
+                build_local_gemini_video_operations_list_response(state, request_context, decision)
+                    .await
             }
             _ => build_ai_public_error_response(
                 http::StatusCode::METHOD_NOT_ALLOWED,
@@ -1739,21 +1871,32 @@ async fn maybe_build_local_gemini_video_operations_response(
         });
     }
 
-    let Some(operation_path) = request_context
-        .request_path
-        .strip_prefix("/v1beta/operations/")
-    else {
+    let operation_path = extract_gemini_video_operation_subpath(&request_context.request_path)?;
+    let is_model_scoped_operation = request_context.request_path.starts_with("/v1beta/models/")
+        || request_context.request_path.starts_with("/v1/models/");
+    if is_model_scoped_operation
+        && (request_context.request_method == http::Method::GET
+            || (request_context.request_method == http::Method::POST
+                && operation_path.ends_with(":cancel")))
+    {
         return None;
-    };
+    }
 
     Some(match request_context.request_method {
         http::Method::GET => {
             build_local_gemini_video_operation_detail_response(state, decision, operation_path)
                 .await
         }
+        http::Method::DELETE => {
+            build_local_gemini_video_operation_delete_response(state, decision, operation_path)
+                .await
+        }
         http::Method::POST if operation_path.ends_with(":cancel") => {
             build_local_gemini_video_operation_cancel_response(state, decision, operation_path)
                 .await
+        }
+        http::Method::POST if operation_path.ends_with(":wait") => {
+            build_local_gemini_video_operation_wait_response(state, decision, operation_path).await
         }
         _ => build_ai_public_error_response(
             http::StatusCode::METHOD_NOT_ALLOWED,
@@ -1764,6 +1907,7 @@ async fn maybe_build_local_gemini_video_operations_response(
 
 async fn build_local_gemini_video_operations_list_response(
     state: &AppState,
+    request_context: &GatewayPublicRequestContext,
     decision: &GatewayControlDecision,
 ) -> Response<Body> {
     let Some(user_id) = allowed_ai_public_user_id(decision) else {
@@ -1772,6 +1916,14 @@ async fn build_local_gemini_video_operations_list_response(
             AI_PUBLIC_UNAUTHORIZED_DETAIL,
         );
     };
+    let page_size = query_param_value(request_context.request_query_string.as_deref(), "pageSize")
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(50)
+        .min(100);
+    let offset = query_param_value(request_context.request_query_string.as_deref(), "pageToken")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
 
     let filter = VideoTaskQueryFilter {
         user_id: Some(user_id.to_string()),
@@ -1779,7 +1931,10 @@ async fn build_local_gemini_video_operations_list_response(
         model_substring: None,
         client_api_format: Some("gemini:video".to_string()),
     };
-    let tasks = match state.list_video_task_page(&filter, 0, 100).await {
+    let mut tasks = match state
+        .list_video_task_page(&filter, offset, page_size.saturating_add(1))
+        .await
+    {
         Ok(tasks) => tasks,
         Err(_) => {
             return build_ai_public_internal_error_response(
@@ -1788,13 +1943,21 @@ async fn build_local_gemini_video_operations_list_response(
             );
         }
     };
+    let has_more = tasks.len() > page_size;
+    if has_more {
+        tasks.truncate(page_size);
+    }
     let operations = tasks
         .into_iter()
-        .filter(is_gemini_video_task)
+        .filter(|task| is_gemini_video_task(task) && task.status != VideoTaskStatus::Deleted)
         .map(|task| build_gemini_video_operation_payload(&task))
         .collect::<Vec<_>>();
 
-    Json(json!({ "operations": operations })).into_response()
+    let mut body = json!({ "operations": operations });
+    if has_more {
+        body["nextPageToken"] = Value::String(offset.saturating_add(page_size).to_string());
+    }
+    Json(body).into_response()
 }
 
 async fn build_local_gemini_video_operation_detail_response(
@@ -1873,6 +2036,91 @@ async fn build_local_gemini_video_operation_cancel_response(
     }
 }
 
+async fn build_local_gemini_video_operation_delete_response(
+    state: &AppState,
+    decision: &GatewayControlDecision,
+    operation_path: &str,
+) -> Response<Body> {
+    let task =
+        match find_user_gemini_video_task_for_operation(state, decision, operation_path).await {
+            Ok(Some(task)) if task.status != VideoTaskStatus::Deleted => task,
+            Ok(Some(_)) | Ok(None) => {
+                return build_ai_public_error_response(
+                    http::StatusCode::NOT_FOUND,
+                    GEMINI_VIDEO_TASK_NOT_FOUND_DETAIL,
+                );
+            }
+            Err(_) => {
+                return build_ai_public_internal_error_response(
+                    "gemini_video_operation_delete_lookup",
+                    "data_store_unavailable",
+                );
+            }
+        };
+    if let Err(_) = state
+        .mark_video_task_deleted(&task, crate::clock::current_unix_secs())
+        .await
+    {
+        return build_ai_public_internal_error_response(
+            "gemini_video_operation_delete",
+            "data_store_unavailable",
+        );
+    }
+    Json(json!({})).into_response()
+}
+
+async fn build_local_gemini_video_operation_wait_response(
+    state: &AppState,
+    decision: &GatewayControlDecision,
+    operation_path: &str,
+) -> Response<Body> {
+    let Some(user_id) = allowed_ai_public_user_id(decision) else {
+        return build_ai_public_error_response(
+            http::StatusCode::UNAUTHORIZED,
+            AI_PUBLIC_UNAUTHORIZED_DETAIL,
+        );
+    };
+    let mut task =
+        match find_user_gemini_video_task_for_operation(state, decision, operation_path).await {
+            Ok(Some(task)) if task.status != VideoTaskStatus::Deleted => task,
+            Ok(Some(_)) | Ok(None) => {
+                return build_ai_public_error_response(
+                    http::StatusCode::NOT_FOUND,
+                    GEMINI_VIDEO_TASK_NOT_FOUND_DETAIL,
+                );
+            }
+            Err(_) => {
+                return build_ai_public_internal_error_response(
+                    "gemini_video_operation_wait_lookup",
+                    "data_store_unavailable",
+                );
+            }
+        };
+
+    if task.status.is_active() {
+        let short_id = gemini_operation_short_id(&task);
+        let refresh_path = format!("/v1beta/operations/{short_id}");
+        if let Some(refresh_plan) = state.video_tasks.prepare_read_refresh_sync_plan_for_user(
+            Some("gemini"),
+            &refresh_path,
+            user_id,
+            "gemini-video-wait",
+        ) {
+            let _ = state.execute_video_task_refresh_plan(&refresh_plan).await;
+            if let Ok(Some(updated)) = state
+                .find_video_task_by_short_id_for_user(&short_id, user_id)
+                .await
+            {
+                if is_gemini_video_task(&updated) {
+                    task = updated;
+                }
+            }
+        }
+    }
+
+    Json(build_gemini_video_operation_payload(&task)).into_response()
+}
+
 async fn find_user_gemini_video_task_for_operation(
     state: &AppState,
     decision: &GatewayControlDecision,
@@ -1903,6 +2151,7 @@ fn extract_short_id_from_gemini_operation_path(operation_path: &str) -> Option<&
     }
     let short_id = trimmed
         .strip_suffix(":cancel")
+        .or_else(|| trimmed.strip_suffix(":wait"))
         .unwrap_or(trimmed)
         .rsplit('/')
         .next()?;
@@ -1915,35 +2164,12 @@ fn is_gemini_video_task(task: &StoredVideoTask) -> bool {
 
 fn build_gemini_video_operation_payload(task: &StoredVideoTask) -> serde_json::Value {
     match task.status {
-        VideoTaskStatus::Completed => json!({
-            "name": gemini_video_operation_name(task),
-            "done": true,
-            "response": {
-                "generateVideoResponse": {
-                    "generatedSamples": [
-                        {
-                            "video": {
-                                "uri": format!(
-                                    "/v1beta/files/aev_{}:download?alt=media",
-                                    gemini_operation_short_id(task)
-                                ),
-                                "mimeType": "video/mp4",
-                            }
-                        }
-                    ]
-                }
-            }
-        }),
         VideoTaskStatus::Failed | VideoTaskStatus::Expired => json!({
             "name": gemini_video_operation_name(task),
             "done": true,
             "error": gemini_video_task_error_projection(task),
         }),
-        _ => json!({
-            "name": gemini_video_operation_name(task),
-            "done": false,
-            "metadata": gemini_video_operation_metadata(task),
-        }),
+        _ => aether_video_tasks_core::build_gemini_operation_payload_from_stored_task(task),
     }
 }
 

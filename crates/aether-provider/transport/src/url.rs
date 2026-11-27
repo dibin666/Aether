@@ -285,14 +285,18 @@ pub fn build_passthrough_path_url(
     }
 
     let (trimmed_path, path_query) = split_path_query(trimmed_path);
-    let normalized_base_url =
-        if trimmed_base_url.ends_with("/v1beta") && trimmed_path.starts_with("/v1beta") {
-            trimmed_base_url.trim_end_matches("/v1beta")
-        } else if trimmed_base_url.ends_with("/v1") && trimmed_path.starts_with("/v1/") {
-            trimmed_base_url.trim_end_matches("/v1")
-        } else {
-            trimmed_base_url
-        };
+    let normalized_base_url = if trimmed_path.starts_with("/v1beta")
+        || trimmed_path.starts_with("/v1/")
+        || trimmed_path == "/v1"
+        || trimmed_path.starts_with("/upload/v1")
+    {
+        trimmed_base_url
+            .strip_suffix("/v1beta")
+            .or_else(|| trimmed_base_url.strip_suffix("/v1"))
+            .unwrap_or(trimmed_base_url)
+    } else {
+        trimmed_base_url
+    };
 
     let mut url = format!("{normalized_base_url}{trimmed_path}");
     append_merged_query(&mut url, base_query, path_query, query, blocked_keys);

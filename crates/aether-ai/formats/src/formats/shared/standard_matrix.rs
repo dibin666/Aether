@@ -1975,7 +1975,7 @@ mod tests {
             "application/json"
         );
         assert_eq!(
-            converted["generationConfig"]["responseSchema"]["type"],
+            converted["generationConfig"]["responseJsonSchema"]["type"],
             "object"
         );
         assert_eq!(

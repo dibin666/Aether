@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value};
 
 use crate::formats::openai::embedding::request::namespace_extensions;
-use crate::protocol::canonical::{CanonicalEmbedding, CanonicalEmbeddingResponse, CanonicalUsage};
+use crate::protocol::canonical::{
+    namespace_extension_object, CanonicalEmbedding, CanonicalEmbeddingResponse, CanonicalUsage,
+};
 
 pub fn from(body_json: &Value) -> Option<CanonicalEmbeddingResponse> {
     let body = body_json.as_object()?;
@@ -38,6 +40,7 @@ pub fn from(body_json: &Value) -> Option<CanonicalEmbeddingResponse> {
                 .and_then(|value| usize::try_from(value).ok())
                 .unwrap_or(fallback_index),
             embedding,
+            raw_embedding: None,
             extensions,
         });
     }
@@ -66,6 +69,69 @@ pub fn from(body_json: &Value) -> Option<CanonicalEmbeddingResponse> {
         usage: aliyun_usage_to_canonical(body.get("usage")),
         extensions,
     })
+}
+
+pub fn to(canonical: &CanonicalEmbeddingResponse) -> Option<Value> {
+    if canonical.embeddings.is_empty() {
+        return None;
+    }
+    let embeddings = canonical
+        .embeddings
+        .iter()
+        .map(|entry| {
+            let mut item = Map::new();
+            item.insert("index".to_string(), Value::from(entry.index as u64));
+            item.insert("embedding".to_string(), entry.embedding_value());
+            if let Some(kind) = entry
+                .extensions
+                .get("openai")
+                .and_then(|ext| ext.get("type"))
+                .cloned()
+            {
+                item.insert("type".to_string(), kind);
+            }
+            item.extend(namespace_extension_object(
+                &entry.extensions,
+                "aliyun",
+                &item,
+            ));
+            Value::Object(item)
+        })
+        .collect::<Vec<_>>();
+
+    let mut response = Map::new();
+    response.insert(
+        "output".to_string(),
+        serde_json::json!({ "embeddings": embeddings }),
+    );
+    if !canonical.model.trim().is_empty() && canonical.model != "unknown" {
+        response.insert("model".to_string(), Value::String(canonical.model.clone()));
+    }
+    if let Some(usage) = &canonical.usage {
+        if let Some(aliyun_usage) = usage.extensions.get("aliyun").and_then(Value::as_object) {
+            response.insert("usage".to_string(), Value::Object(aliyun_usage.clone()));
+        } else {
+            response.insert(
+                "usage".to_string(),
+                serde_json::json!({
+                    "input_tokens": usage.input_tokens,
+                    "total_tokens": usage.total_tokens.max(usage.input_tokens),
+                }),
+            );
+        }
+    }
+    if !canonical.id.trim().is_empty() && canonical.id != "aliyun-request-unknown" {
+        response.insert(
+            "request_id".to_string(),
+            Value::String(canonical.id.clone()),
+        );
+    }
+    response.extend(namespace_extension_object(
+        &canonical.extensions,
+        "aliyun",
+        &response,
+    ));
+    Some(Value::Object(response))
 }
 
 fn aliyun_usage_to_canonical(value: Option<&Value>) -> Option<CanonicalUsage> {

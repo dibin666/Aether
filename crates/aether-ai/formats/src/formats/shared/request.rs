@@ -190,6 +190,36 @@ pub fn resolve_upstream_is_stream_for_provider(
     )
 }
 
+pub fn endpoint_config_allows_openai_search_passthrough(
+    endpoint_config: Option<&serde_json::Value>,
+) -> bool {
+    let Some(config) = endpoint_config.and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    let search = config.get("search").and_then(serde_json::Value::as_object);
+    for candidate in [
+        search.and_then(|value| value.get("passthrough")),
+        search.and_then(|value| value.get("passthrough_extra")),
+        config.get("search_passthrough"),
+        config.get("passthrough_extra"),
+        config.get("passthrough"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if candidate.as_bool() == Some(true) {
+            return true;
+        }
+        if candidate
+            .as_str()
+            .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("true"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

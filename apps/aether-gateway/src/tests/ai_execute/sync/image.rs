@@ -267,6 +267,7 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl() {
                         .unwrap_or_default(),
                     image_size: body_json
                         .get("generationConfig")
+                        .and_then(|value| value.get("imageConfig"))
                         .and_then(|value| value.get("imageSize"))
                         .and_then(|value| value.as_str())
                         .unwrap_or_default()
@@ -390,7 +391,7 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl() {
         seen_execution_runtime_request.response_modalities,
         vec!["TEXT".to_string(), "IMAGE".to_string()]
     );
-    assert_eq!(seen_execution_runtime_request.image_size, "1024x1024");
+    assert_eq!(seen_execution_runtime_request.image_size, "1K");
 
     gateway_handle.abort();
     execution_runtime_handle.abort();

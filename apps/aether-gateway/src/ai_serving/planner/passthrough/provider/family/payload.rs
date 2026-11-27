@@ -279,7 +279,10 @@ pub(crate) async fn maybe_build_local_same_format_provider_decision_payload_for_
     let content_type = provider_request_headers
         .get("content-type")
         .cloned()
-        .or_else(|| (!has_binary_body).then(|| "application/json".to_string()));
+        .or_else(|| {
+            (!has_binary_body && provider_request_body.is_some())
+                .then(|| "application/json".to_string())
+        });
 
     let mut decision = build_ai_execution_decision_response(AiExecutionDecisionResponseParts {
         decision_is_stream: spec_metadata.require_streaming,
@@ -341,7 +344,12 @@ pub(crate) async fn maybe_build_local_same_format_provider_decision_payload_for_
     decision
         .provider_request_headers
         .retain(|name, _| !name.eq_ignore_ascii_case(EXECUTION_RESPONSE_BODY_MODE_HEADER));
-    if !spec_metadata.require_streaming && decision.provider_request_body_base64.is_some() {
+    if !spec_metadata.require_streaming
+        && (decision.provider_request_body_base64.is_some()
+            || spec
+                .operation
+                .is_some_and(crate::ai_serving::ApiOperation::is_resource_passthrough))
+    {
         decision.provider_request_headers.insert(
             EXECUTION_RESPONSE_BODY_MODE_HEADER.to_string(),
             ExecutionResponseBodyMode::PreserveBytes

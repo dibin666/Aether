@@ -10,6 +10,7 @@ import {
   isModelTestableEndpoint,
   isModelTestableApiFormat,
   listModelTestMappedModelOptions,
+  listModelTestModes,
   modelTestMappingScopeMatchesEndpoint,
   normalizeModelTestMappedModelSelection,
   selectPreferredModelTestEndpoint,
@@ -389,13 +390,9 @@ describe('buildExactModelMappingTestRequest', () => {
 
 describe('isModelTestableApiFormat', () => {
   it.each([
-    'openai:realtime',
-    'codex:live',
-    'openai:video',
-    'gemini:video',
-    'gemini:files',
-    '  OPENAI:VIDEO  ',
-  ])('excludes endpoint formats without a model-test request contract: %s', (apiFormat) => {
+    '',
+    '   ',
+  ])('rejects empty endpoint formats: %s', (apiFormat) => {
     expect(isModelTestableApiFormat(apiFormat)).toBe(false)
   })
 
@@ -405,13 +402,45 @@ describe('isModelTestableApiFormat', () => {
     'openai:responses:compact',
     'openai:search',
     'openai:image',
+    'openai:realtime',
+    'openai:video',
+    'codex:live',
     'claude:messages',
     'gemini:generate_content',
-    'openai:image',
+    'gemini:video',
+    'gemini:files',
     'openai:embedding',
     'jina:rerank',
-  ])('allows synchronous model-test endpoint formats: %s', (apiFormat) => {
+  ])('allows model-test endpoint formats: %s', (apiFormat) => {
     expect(isModelTestableApiFormat(apiFormat)).toBe(true)
+  })
+})
+
+describe('listModelTestModes', () => {
+  it('exposes sub-endpoint modes for responses, claude, image, files, and antigravity', () => {
+    expect(listModelTestModes('openai:responses').map(m => m.value)).toEqual([
+      'default',
+      'websocket',
+      'trace_summarize',
+    ])
+    expect(listModelTestModes('claude:messages').map(m => m.value)).toEqual([
+      'default',
+      'count_tokens',
+    ])
+    expect(listModelTestModes('openai:image', 'openai').map(m => m.value)).toEqual([
+      'default',
+      'edit',
+    ])
+    expect(listModelTestModes('gemini:files').map(m => m.value)).toEqual([
+      'default',
+      'upload',
+    ])
+    expect(listModelTestModes('gemini:generate_content', 'antigravity').map(m => m.value)).toEqual([
+      'default',
+      'load_code_assist',
+      'fetch_available_models',
+      'retrieve_user_quota',
+    ])
   })
 })
 
@@ -814,5 +843,89 @@ describe('extractModelTestResponsePreview', () => {
     expect(extractModelTestResponsePreview({
       model: 'glm-4.5-air',
     })).toBe('返回模型：glm-4.5-air')
+  })
+
+  it('does not treat non-image string data fields as base64 images', () => {
+    expect(extractModelTestImagePreviews({
+      data: 'plain-text-not-an-image',
+    })).toEqual([])
+  })
+
+  it('extracts Gemini inlineData images and separates thought from visible text', () => {
+    expect(extractModelTestResponsePreview({
+      candidates: [{
+        content: {
+          parts: [
+            { text: 'internal reasoning', thought: true },
+            { text: 'final visible answer' },
+          ],
+        },
+      }],
+    })).toBe('final visible answer')
+
+    expect(extractModelTestImagePreviews({
+      candidates: [{
+        content: {
+          parts: [{
+            inlineData: {
+              mimeType: 'image/png',
+              data: 'aGVsbG8=',
+            },
+          }],
+        },
+      }],
+    })).toEqual([{
+      src: 'data:image/png;base64,aGVsbG8=',
+      label: '图片 1',
+      source: 'base64',
+    }])
+  })
+
+  it('extracts previews for search, transcription, interactions, decisions, embeddings, count_tokens, websocket, video, and files', () => {
+    expect(extractModelTestResponsePreview({ output: 'search summary text' })).toBe('search summary text')
+    expect(extractModelTestResponsePreview({ text: 'transcribed hello' })).toBe('transcribed hello')
+    expect(extractModelTestResponsePreview({
+      outputs: [{ type: 'thought', thought: 'thinking' }, { type: 'text', text: 'interaction reply' }],
+    })).toBe('interaction reply')
+    expect(extractModelTestResponsePreview({ answers: { is_test: true } })).toBe('is_test=true')
+    expect(extractModelTestResponsePreview({ embedding: { values: [0.1, 0.2, 0.3] } })).toContain('3')
+    expect(extractModelTestResponsePreview({ output: { embeddings: [{ embedding: [0.1, 0.2] }] } })).toContain('2')
+    expect(extractModelTestResponsePreview({ data: { embedding: [0.1, 0.2, 0.3, 0.4] } })).toContain('4')
+    expect(extractModelTestResponsePreview({ input_tokens: 42 })).toBe('input_tokens: 42')
+    expect(extractModelTestResponsePreview({
+      websocket: true,
+      event_count: 2,
+      last_event: { type: 'session.created' },
+    })).toBe('WebSocket 101 · 2 events (session.created)')
+    expect(extractModelTestResponsePreview({
+      name: 'models/veo-3/operations/op-1',
+      done: false,
+    })).toBe('models/veo-3/operations/op-1 (running)')
+    expect(extractModelTestResponsePreview({
+      file: { name: 'files/abc', state: 'ACTIVE' },
+    })).toBe('files/abc (ACTIVE)')
+  })
+
+  it('inherits fixed provider permissions for grok, windsurf, kiro bearer, and vertex service_account', () => {
+    expect(isModelTestableEndpoint(
+      { api_format: 'openai:chat', is_active: true },
+      [{ api_formats: ['legacy'], auth_type: 'bearer', is_active: true }],
+      'grok',
+    )).toBe(true)
+    expect(isModelTestableEndpoint(
+      { api_format: 'openai:chat', is_active: true },
+      [{ api_formats: ['legacy'], auth_type: 'bearer', is_active: true }],
+      'windsurf',
+    )).toBe(true)
+    expect(isModelTestableEndpoint(
+      { api_format: 'claude:messages', is_active: true },
+      [{ api_formats: ['legacy'], auth_type: 'bearer', is_active: true }],
+      'kiro',
+    )).toBe(true)
+    expect(isModelTestableEndpoint(
+      { api_format: 'gemini:generate_content', is_active: true },
+      [{ api_formats: ['legacy'], auth_type: 'service_account', is_active: true }],
+      'vertex_ai',
+    )).toBe(true)
   })
 })

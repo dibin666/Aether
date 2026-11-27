@@ -23,6 +23,7 @@ pub(super) async fn maybe_build_local_video_create_decision_payload_for_candidat
     state: &AppState,
     parts: &http::request::Parts,
     body_json: &serde_json::Value,
+    body_base64: Option<&str>,
     trace_id: &str,
     input: &LocalVideoCreateDecisionInput,
     attempt: LocalVideoCreateCandidateAttempt,
@@ -32,7 +33,14 @@ pub(super) async fn maybe_build_local_video_create_decision_payload_for_candidat
     let planner_state = PlannerAppState::new(state);
     let attempt_identity = attempt.attempt_identity();
     let Some(resolved) = resolve_local_video_create_candidate_payload_parts(
-        state, parts, body_json, trace_id, input, &attempt, spec,
+        state,
+        parts,
+        body_json,
+        body_base64,
+        trace_id,
+        input,
+        &attempt,
+        spec,
     )
     .await?
     else {
@@ -110,7 +118,7 @@ pub(super) async fn maybe_build_local_video_create_decision_payload_for_candidat
         request_query_string: parts.uri.query(),
         request_origin: Some(crate::ai_serving::request_origin_from_parts(parts)),
         original_request_body_json: Some(body_json),
-        original_request_body_base64: None,
+        original_request_body_base64: body_base64,
         client_session_affinity: input.client_session_affinity.as_ref(),
         routing_policy: input.routing_policy.as_ref(),
         scheduler_affinity_epoch: eligible.orchestration.scheduler_affinity_epoch,
@@ -129,6 +137,8 @@ pub(super) async fn maybe_build_local_video_create_decision_payload_for_candidat
         mapped_model,
         provider_request_headers,
         provider_request_body,
+        provider_request_body_base64,
+        content_type: resolved_content_type,
         upstream_url,
     } = resolved;
     let request_encoding = resolve_transport_request_encoding_policy(&transport);
@@ -156,15 +166,21 @@ pub(super) async fn maybe_build_local_video_create_decision_payload_for_candidat
         mapped_model,
         prompt_cache_key: None,
         provider_request_headers,
-        provider_request_body: Some(provider_request_body),
-        provider_request_body_base64: None,
-        content_type: parts
-            .headers
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned),
+        provider_request_body: if provider_request_body_base64.is_some() {
+            None
+        } else {
+            Some(provider_request_body)
+        },
+        provider_request_body_base64,
+        content_type: resolved_content_type.or_else(|| {
+            parts
+                .headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned)
+        }),
         content_encoding: request_encoding.content_encoding,
         request_gzip: request_encoding.request_gzip,
         proxy,

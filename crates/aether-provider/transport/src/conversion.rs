@@ -18,8 +18,8 @@ use crate::policy::{
     local_standard_transport_unsupported_reason_with_network,
 };
 use crate::vertex::{
-    is_vertex_api_key_transport_context, is_vertex_transport_context,
-    local_vertex_gemini_transport_unsupported_reason_with_network,
+    is_vertex_api_key_transport_context, is_vertex_service_account_transport_context,
+    is_vertex_transport_context, local_vertex_gemini_transport_unsupported_reason_with_network,
     resolve_local_vertex_api_key_query_auth, VERTEX_API_KEY_QUERY_PARAM,
 };
 use crate::windsurf::{
@@ -153,12 +153,18 @@ pub fn request_conversion_transport_unsupported_reason(
     }
 
     match normalize_api_format_alias(&transport.endpoint.api_format).as_str() {
+        "openai:chat" if is_vertex_transport_context(transport) => {
+            local_vertex_gemini_transport_unsupported_reason_with_network(transport)
+        }
         "openai:chat" => local_openai_chat_transport_unsupported_reason(transport),
         "openai:responses" | "openai:responses:compact" => {
             local_standard_transport_unsupported_reason_with_network(
                 transport,
                 transport.endpoint.api_format.trim(),
             )
+        }
+        "claude:messages" if is_vertex_transport_context(transport) => {
+            local_vertex_gemini_transport_unsupported_reason_with_network(transport)
         }
         "claude:messages" => {
             local_standard_transport_unsupported_reason_with_network(transport, "claude:messages")
@@ -247,6 +253,16 @@ fn request_direct_auth_for_provider_format(
         "openai:chat" if is_windsurf_provider_transport(transport) => {
             resolve_windsurf_cascade_auth(transport)
         }
+        "openai:chat" | "openai:embedding" if is_vertex_transport_context(transport) => {
+            if is_vertex_api_key_transport_context(transport) {
+                resolve_local_vertex_api_key_query_auth(transport)
+                    .map(|auth| (VERTEX_API_KEY_QUERY_PARAM.to_string(), auth.value))
+            } else if is_vertex_service_account_transport_context(transport) {
+                None
+            } else {
+                resolve_local_openai_bearer_auth(transport)
+            }
+        }
         "openai:chat"
         | "openai:responses"
         | "openai:responses:compact"
@@ -265,6 +281,16 @@ fn request_direct_auth_for_provider_format(
                     .map(|auth| (VERTEX_API_KEY_QUERY_PARAM.to_string(), auth.value))
             } else {
                 resolve_local_gemini_auth(transport)
+            }
+        }
+        "claude:messages" if is_vertex_transport_context(transport) => {
+            if is_vertex_api_key_transport_context(transport) {
+                resolve_local_vertex_api_key_query_auth(transport)
+                    .map(|auth| (VERTEX_API_KEY_QUERY_PARAM.to_string(), auth.value))
+            } else if is_vertex_service_account_transport_context(transport) {
+                None
+            } else {
+                resolve_local_standard_auth(transport)
             }
         }
         "claude:messages" => resolve_local_standard_auth(transport),

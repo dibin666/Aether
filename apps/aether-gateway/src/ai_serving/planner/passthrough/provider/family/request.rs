@@ -18,10 +18,11 @@ use crate::ai_serving::transport::antigravity::{
     AntigravityRequestSideSupport, AntigravityRequestSideUnsupportedReason,
 };
 use crate::ai_serving::transport::{
-    body_rules_have_enabled_rules, build_gemini_cli_v1internal_request, build_grok_browser_headers,
-    build_grok_upstream_url, build_same_format_provider_headers,
-    resolve_local_gemini_cli_request_auth, GeminiCliRequestAuth, GeminiCliRequestAuthSupport,
-    GeminiCliRequestEnvelopeSupport, GrokHeaderInput, SameFormatProviderCompatibilityEdit,
+    body_rules_apply_to_non_json_upload, body_rules_have_enabled_rules,
+    build_gemini_cli_v1internal_request, build_grok_browser_headers, build_grok_upstream_url,
+    build_same_format_provider_headers, resolve_local_gemini_cli_request_auth,
+    GeminiCliRequestAuth, GeminiCliRequestAuthSupport, GeminiCliRequestEnvelopeSupport,
+    GrokHeaderInput, SameFormatProviderCompatibilityEdit,
     SameFormatProviderCompatibilityEditAction, SameFormatProviderHeadersInput, GROK_CHAT_PATH,
 };
 use crate::ai_serving::{
@@ -210,8 +211,29 @@ async fn resolve_native_provider_candidate_payload_parts(
     else {
         return Ok(None);
     };
-    if spec.api_format == "openai:transcription" {
+    if spec.api_format == "openai:transcription"
+        && !spec
+            .operation
+            .is_some_and(crate::ai_serving::ApiOperation::is_resource_passthrough)
+    {
         return resolve_local_openai_transcription_candidate_payload_parts(
+            state,
+            parts,
+            trace_id,
+            body_json,
+            body_base64,
+            input,
+            attempt,
+            prepared,
+            spec,
+        )
+        .await;
+    }
+    if spec
+        .operation
+        .is_some_and(crate::ai_serving::ApiOperation::is_resource_passthrough)
+    {
+        return resolve_local_resource_passthrough_candidate_payload_parts(
             state,
             parts,
             trace_id,
@@ -345,7 +367,7 @@ async fn resolve_native_provider_candidate_payload_parts(
     );
     if spec.operation != Some(crate::ai_serving::ApiOperation::OpenAiMemoriesSummarize) {
         if let Err(violation) =
-        crate::ai_serving::finalize_openai_provider_request_with_codex_model_capabilities_and_reasoning_replay_policy(
+        crate::ai_serving::finalize_openai_provider_request_with_codex_model_capabilities_and_reasoning_replay_policy_with_search_passthrough(
             &mut base_provider_request_body,
             crate::ai_serving::OpenAiProviderRequestFinalization {
                 source_api_format: spec.api_format,
@@ -362,6 +384,9 @@ async fn resolve_native_provider_candidate_payload_parts(
             },
             codex_model_capabilities.as_ref(),
             reasoning_replay_policy,
+            crate::ai_serving::planner::common::endpoint_config_allows_openai_search_passthrough(
+                transport.endpoint.config.as_ref(),
+            ),
         )
     {
         mark_skipped_local_same_format_provider_candidate_with_extra_data(
@@ -681,6 +706,15 @@ async fn resolve_native_provider_candidate_payload_parts(
         prepared.provider_api_format.as_str(),
         &mut provider_request_headers,
     );
+    if crate::ai_serving::api_format_alias_matches(
+        prepared.provider_api_format.as_str(),
+        "claude:messages",
+    ) {
+        crate::ai_serving::transport::auth::sanitize_claude_request_body_for_anthropic_version(
+            &mut provider_request_body,
+            &provider_request_headers,
+        );
+    }
     request_identity_response_encoding_when_redacted(
         &mut provider_request_headers,
         redaction.redacted,
@@ -707,6 +741,264 @@ async fn resolve_native_provider_candidate_payload_parts(
     }))
 }
 
+async fn resolve_local_resource_passthrough_candidate_payload_parts(
+    state: &AppState,
+    parts: &http::request::Parts,
+    trace_id: &str,
+    body_json: &Value,
+    body_base64: Option<&str>,
+    input: &LocalSameFormatProviderDecisionInput,
+    attempt: &LocalSameFormatProviderCandidateAttempt,
+    prepared: PreparedSameFormatProviderCandidate,
+    spec: LocalSameFormatProviderSpec,
+) -> Result<Option<LocalSameFormatProviderCandidatePayloadParts>, GatewayError> {
+    let candidate = &attempt.eligible.candidate;
+    let transport = Arc::clone(&prepared.transport);
+    let effective_headers = input.effective_headers(&parts.headers);
+    let Some(upstream_url) = super::super::request::build_same_format_resource_upstream_url(
+        parts,
+        &transport,
+        &prepared.mapped_model,
+        prepared.provider_api_format.as_str(),
+        spec,
+        prepared.upstream_is_stream,
+        prepared.kiro_auth.as_ref(),
+    ) else {
+        mark_skipped_local_same_format_provider_candidate_with_failure_diagnostic(
+            state,
+            input,
+            trace_id,
+            candidate,
+            attempt.candidate_index,
+            &attempt.candidate_id,
+            "upstream_url_missing",
+            CandidateFailureDiagnostic::upstream_url_missing(
+                spec.api_format,
+                prepared.provider_api_format.as_str(),
+                "resource_passthrough_url",
+            ),
+        )
+        .await;
+        return Ok(None);
+    };
+
+    let has_binary_body = body_base64
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    let is_empty_bodyless = !has_binary_body
+        && matches!(
+            parts.method,
+            http::Method::GET | http::Method::DELETE | http::Method::HEAD
+        )
+        && body_json.as_object().is_none_or(|object| object.is_empty());
+
+    let mut compatibility_edits = Vec::new();
+    let mut provider_request_body = None;
+    let mut provider_request_body_base64 = None;
+    let content_type_owned: Option<String>;
+    let mut redaction_active = false;
+
+    if has_binary_body {
+        let upload_content_type = effective_headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok());
+        if body_rules_apply_to_non_json_upload(
+            transport.endpoint.body_rules.as_ref(),
+            Some(effective_headers),
+            upload_content_type,
+            body_base64,
+        ) {
+            mark_skipped_local_same_format_provider_candidate_with_failure_diagnostic(
+                state,
+                input,
+                trace_id,
+                candidate,
+                attempt.candidate_index,
+                &attempt.candidate_id,
+                "transport_body_rules_unsupported_for_binary_upload",
+                CandidateFailureDiagnostic::body_rules_unsupported_for_binary_upload(
+                    spec.api_format,
+                    prepared.provider_api_format.as_str(),
+                    "resource_passthrough_binary_upload",
+                ),
+            )
+            .await;
+            return Ok(None);
+        }
+        provider_request_body_base64 = body_base64.map(|v| v.trim().to_string());
+        content_type_owned = effective_headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+    } else if is_empty_bodyless {
+        content_type_owned = Some(String::new());
+    } else {
+        let reasoning_replay_policy = openai_responses_reasoning_replay_policy(
+            transport.provider.provider_type.as_str(),
+            transport.endpoint.base_url.as_str(),
+            prepared.mapped_model.as_str(),
+        );
+        let redaction = resolve_provider_chat_pii_redaction(
+            state,
+            parts,
+            body_json,
+            &input.auth_context,
+            spec.api_format,
+            reasoning_replay_policy,
+            &attempt.candidate_id,
+        )
+        .await?;
+        redaction_active = redaction.redacted;
+        let mut next_body = redaction.body_json.into_owned();
+        if let Some(obj) = next_body.as_object_mut() {
+            if obj
+                .get("model")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+                && !input.requested_model.is_empty()
+                && !prepared.mapped_model.is_empty()
+            {
+                let previous = obj
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if previous != prepared.mapped_model {
+                    obj.insert(
+                        "model".to_string(),
+                        Value::String(prepared.mapped_model.clone()),
+                    );
+                    compatibility_edits.push(SameFormatProviderCompatibilityEdit {
+                        field: "model".to_string(),
+                        action: SameFormatProviderCompatibilityEditAction::RuntimeRewrite,
+                        detail: "rewrote resource request model to mapped upstream model"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+        if !crate::ai_serving::transport::apply_local_body_rules_with_request_headers(
+            &mut next_body,
+            transport.endpoint.body_rules.as_ref(),
+            Some(body_json),
+            Some(effective_headers),
+        ) {
+            mark_skipped_local_same_format_provider_candidate_with_extra_data(
+                state,
+                input,
+                trace_id,
+                candidate,
+                attempt.candidate_index,
+                &attempt.candidate_id,
+                "provider_request_body_missing",
+                same_format_provider_request_body_failure_extra_data(
+                    body_json,
+                    attempt.eligible.provider_api_format.as_str(),
+                    transport.endpoint.body_rules.as_ref(),
+                    "resource_passthrough_body_rules",
+                ),
+            )
+            .await;
+            return Ok(None);
+        }
+        if prepared.is_claude_code {
+            let before = next_body.clone();
+            crate::ai_serving::transport::claude_code::sanitize_claude_code_request_body(
+                &mut next_body,
+            );
+            if before != next_body {
+                compatibility_edits.push(SameFormatProviderCompatibilityEdit {
+                    field: "body".to_string(),
+                    action: SameFormatProviderCompatibilityEditAction::ProviderCompatibilityRewrite,
+                    detail: "sanitized Claude Code resource body".to_string(),
+                });
+            }
+        }
+        provider_request_body = Some(next_body);
+        content_type_owned = Some("application/json".to_string());
+    }
+
+    let body_for_headers = provider_request_body.as_ref().unwrap_or(body_json);
+    let extra_headers = BTreeMap::new();
+    let Some(mut provider_request_headers) =
+        build_same_format_provider_headers(SameFormatProviderHeadersInput {
+            headers: effective_headers,
+            provider_request_body: body_for_headers,
+            original_request_body: body_json,
+            content_type: content_type_owned.as_deref(),
+            header_rules: transport.endpoint.header_rules.as_ref(),
+            behavior: prepared.behavior,
+            api_operation: spec.operation,
+            auth_header: prepared.auth_header.as_deref(),
+            auth_value: prepared.auth_value.as_deref(),
+            extra_headers: &extra_headers,
+            kiro_auth_config: None,
+            kiro_machine_id: None,
+        })
+    else {
+        mark_skipped_local_same_format_provider_candidate_with_failure_diagnostic(
+            state,
+            input,
+            trace_id,
+            candidate,
+            attempt.candidate_index,
+            &attempt.candidate_id,
+            "transport_header_rules_apply_failed",
+            CandidateFailureDiagnostic::header_rules_apply_failed(
+                attempt.eligible.provider_api_format.as_str(),
+                attempt.eligible.provider_api_format.as_str(),
+                "resource_passthrough_headers",
+            ),
+        )
+        .await;
+        return Ok(None);
+    };
+
+    if crate::ai_serving::api_format_alias_matches(
+        prepared.provider_api_format.as_str(),
+        "claude:messages",
+    ) {
+        if let Some(body) = provider_request_body.as_mut() {
+            if crate::ai_serving::transport::auth::sanitize_claude_request_body_for_anthropic_version(
+                body,
+                &provider_request_headers,
+            ) {
+                compatibility_edits.push(SameFormatProviderCompatibilityEdit {
+                    field: "body".to_string(),
+                    action:
+                        SameFormatProviderCompatibilityEditAction::ProviderCompatibilityRewrite,
+                    detail: "sanitized Claude resource body for anthropic-version compatibility"
+                        .to_string(),
+                });
+            }
+        }
+    }
+    request_identity_response_encoding_when_redacted(
+        &mut provider_request_headers,
+        redaction_active,
+    );
+    let transport_profile = crate::ai_serving::transport::resolve_transport_profile(&transport);
+    Ok(Some(LocalSameFormatProviderCandidatePayloadParts {
+        transport,
+        is_antigravity: prepared.is_antigravity,
+        is_gemini_cli: prepared.behavior.is_gemini_cli,
+        is_kiro: prepared.is_kiro,
+        auth_header: prepared.auth_header,
+        auth_value: prepared.auth_value,
+        provider_api_format: prepared.provider_api_format,
+        mapped_model: prepared.mapped_model,
+        report_kind: prepared.report_kind,
+        upstream_is_stream: prepared.upstream_is_stream,
+        upstream_url,
+        provider_request_headers,
+        provider_request_body,
+        provider_request_body_base64,
+        transport_profile,
+        compatibility_edits,
+        request_redacted: redaction_active,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn resolve_local_openai_transcription_candidate_payload_parts(
     state: &AppState,
@@ -720,7 +1012,15 @@ async fn resolve_local_openai_transcription_candidate_payload_parts(
     spec: LocalSameFormatProviderSpec,
 ) -> Result<Option<LocalSameFormatProviderCandidatePayloadParts>, GatewayError> {
     let candidate = &attempt.eligible.candidate;
-    if body_rules_have_enabled_rules(prepared.transport.endpoint.body_rules.as_ref()) {
+    if body_rules_apply_to_non_json_upload(
+        prepared.transport.endpoint.body_rules.as_ref(),
+        Some(input.effective_headers(&parts.headers)),
+        parts
+            .headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        body_base64,
+    ) {
         mark_skipped_local_same_format_provider_candidate_with_failure_diagnostic(
             state,
             input,

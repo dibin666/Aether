@@ -35,6 +35,117 @@ pub(super) use crate::ai_serving::planner::candidate_materialization::LocalExecu
 pub(super) use crate::ai_serving::planner::candidate_materialization::LocalExecutionCandidateAttemptSource as LocalVideoCreateCandidateAttemptSource;
 pub(super) use crate::ai_serving::planner::decision_input::LocalRequestedModelDecisionInput as LocalVideoCreateDecisionInput;
 
+pub(super) fn resolve_effective_video_request_body_json<'a>(
+    parts: &http::request::Parts,
+    body_json: &'a serde_json::Value,
+    body_base64: Option<&str>,
+) -> std::borrow::Cow<'a, serde_json::Value> {
+    use base64::Engine as _;
+
+    let content_type = parts
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(content_type) =
+        content_type.filter(|value| value.to_ascii_lowercase().contains("multipart/form-data"))
+    else {
+        return std::borrow::Cow::Borrowed(body_json);
+    };
+    let Some(raw_base64) = body_base64.map(str::trim).filter(|value| !value.is_empty()) else {
+        return std::borrow::Cow::Borrowed(body_json);
+    };
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw_base64) else {
+        return std::borrow::Cow::Borrowed(body_json);
+    };
+    let Ok(fields) = crate::ai_serving::parse_multipart_fields(content_type, &bytes) else {
+        return std::borrow::Cow::Borrowed(body_json);
+    };
+
+    let mut merged = body_json.as_object().cloned().unwrap_or_default();
+    for field in fields {
+        if field.filename.is_none() {
+            let Ok(text) = std::str::from_utf8(field.data) else {
+                continue;
+            };
+            let trimmed = text.trim();
+            if field.name == "input_reference" {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    merged.insert(field.name.to_string(), parsed);
+                } else if !trimmed.is_empty() {
+                    merged.insert(
+                        field.name.to_string(),
+                        serde_json::json!({ "image_url": trimmed }),
+                    );
+                }
+            } else {
+                merged.insert(
+                    field.name.to_string(),
+                    serde_json::Value::String(trimmed.to_string()),
+                );
+            }
+        } else if field.name == "input_reference" && !field.data.is_empty() {
+            let mime = detect_multipart_video_reference_mime(
+                field.content_type,
+                field.filename,
+                field.data,
+            );
+            let encoded = base64::engine::general_purpose::STANDARD.encode(field.data);
+            merged.insert(
+                "input_reference".to_string(),
+                serde_json::json!({
+                    "image_url": format!("data:{mime};base64,{encoded}")
+                }),
+            );
+        }
+    }
+    std::borrow::Cow::Owned(serde_json::Value::Object(merged))
+}
+
+fn detect_multipart_video_reference_mime<'a>(
+    part_content_type: Option<&'a str>,
+    filename: Option<&str>,
+    data: &[u8],
+) -> &'a str {
+    if let Some(ct) = part_content_type
+        .map(str::trim)
+        .filter(|ct| !ct.is_empty() && !ct.eq_ignore_ascii_case("application/octet-stream"))
+    {
+        return ct;
+    }
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
+    }
+    if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        return "image/jpeg";
+    }
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if data.len() >= 8 && &data[4..8] == b"ftyp" {
+        return "video/mp4";
+    }
+    if let Some(ext) = filename
+        .and_then(|name| name.rsplit('.').next())
+        .map(str::trim)
+    {
+        if ext.eq_ignore_ascii_case("png") {
+            return "image/png";
+        }
+        if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+            return "image/jpeg";
+        }
+        if ext.eq_ignore_ascii_case("webp") {
+            return "image/webp";
+        }
+        if ext.eq_ignore_ascii_case("mp4") {
+            return "video/mp4";
+        }
+    }
+    "application/octet-stream"
+}
+
 pub(super) async fn resolve_local_video_create_decision_input(
     state: &AppState,
     parts: &http::request::Parts,

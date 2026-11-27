@@ -15,10 +15,22 @@ pub struct CanonicalUsage {
     pub cache_creation_ephemeral_1h_tokens: u64,
     pub cache_read_tokens: u64,
     pub reasoning_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub input_audio_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub output_audio_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub accepted_prediction_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rejected_prediction_tokens: u64,
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

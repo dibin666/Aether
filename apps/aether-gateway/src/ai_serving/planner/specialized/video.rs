@@ -21,14 +21,16 @@ use aether_routing_core::RoutingExecutionPolicy;
 use self::decision::maybe_build_local_video_create_decision_payload_for_candidate;
 use self::support::{
     build_local_video_create_candidate_attempt_source, list_local_video_create_candidate_attempts,
-    resolve_local_video_create_decision_input, LocalVideoCreateCandidateAttempt,
-    LocalVideoCreateCandidateAttemptSource, LocalVideoCreateDecisionInput,
+    resolve_effective_video_request_body_json, resolve_local_video_create_decision_input,
+    LocalVideoCreateCandidateAttempt, LocalVideoCreateCandidateAttemptSource,
+    LocalVideoCreateDecisionInput,
 };
 
 pub(crate) struct LocalVideoCreateSyncAttemptSource<'a> {
     state: &'a AppState,
     parts: &'a http::request::Parts,
     body_json: serde_json::Value,
+    body_base64: Option<&'a str>,
     trace_id: &'a str,
     input: LocalVideoCreateDecisionInput,
     spec: LocalVideoCreateSpec,
@@ -39,6 +41,7 @@ pub(crate) async fn build_local_video_sync_plan_and_reports_for_kind(
     state: &AppState,
     parts: &http::request::Parts,
     body_json: &serde_json::Value,
+    body_base64: Option<&str>,
     trace_id: &str,
     decision: &GatewayControlDecision,
     plan_kind: &str,
@@ -47,13 +50,23 @@ pub(crate) async fn build_local_video_sync_plan_and_reports_for_kind(
         return Ok(Vec::new());
     };
 
-    build_local_sync_plan_and_reports(state, parts, body_json, trace_id, decision, spec).await
+    build_local_sync_plan_and_reports(
+        state,
+        parts,
+        body_json,
+        body_base64,
+        trace_id,
+        decision,
+        spec,
+    )
+    .await
 }
 
 pub(crate) async fn build_local_video_sync_attempt_source_for_kind<'a>(
     state: &'a AppState,
     parts: &'a http::request::Parts,
     body_json: &'a serde_json::Value,
+    body_base64: Option<&'a str>,
     trace_id: &'a str,
     decision: &'a GatewayControlDecision,
     plan_kind: &str,
@@ -62,16 +75,25 @@ pub(crate) async fn build_local_video_sync_attempt_source_for_kind<'a>(
         return Ok(None);
     };
     let spec_metadata = local_video_create_spec_metadata(spec);
+    let effective_input_body =
+        resolve_effective_video_request_body_json(parts, body_json, body_base64);
 
     let Some(input) = resolve_local_video_create_decision_input(
-        state, parts, trace_id, decision, body_json, spec,
+        state,
+        parts,
+        trace_id,
+        decision,
+        effective_input_body.as_ref(),
+        spec,
     )
     .await?
     else {
         return Ok(None);
     };
 
-    let effective_body_json = input.effective_body_json(body_json).clone();
+    let effective_body_json = input
+        .effective_body_json(effective_input_body.as_ref())
+        .clone();
     let Some((candidates, candidate_count)) = build_local_video_create_candidate_attempt_source(
         state,
         trace_id,
@@ -94,6 +116,7 @@ pub(crate) async fn build_local_video_sync_attempt_source_for_kind<'a>(
             state,
             parts,
             body_json: effective_body_json,
+            body_base64,
             trace_id,
             input,
             spec,
@@ -158,6 +181,7 @@ impl LocalVideoCreateSyncAttemptSource<'_> {
             self.state,
             self.parts,
             &self.body_json,
+            self.body_base64,
             self.trace_id,
             &self.input,
             attempt,
@@ -187,6 +211,7 @@ pub(crate) async fn maybe_build_sync_local_video_decision_payload(
     state: &AppState,
     parts: &http::request::Parts,
     body_json: &serde_json::Value,
+    body_base64: Option<&str>,
     trace_id: &str,
     decision: &GatewayControlDecision,
     plan_kind: &str,
@@ -195,15 +220,22 @@ pub(crate) async fn maybe_build_sync_local_video_decision_payload(
         return Ok(None);
     };
     let spec_metadata = local_video_create_spec_metadata(spec);
+    let effective_input_body =
+        resolve_effective_video_request_body_json(parts, body_json, body_base64);
 
     let Some(input) = resolve_local_video_create_decision_input(
-        state, parts, trace_id, decision, body_json, spec,
+        state,
+        parts,
+        trace_id,
+        decision,
+        effective_input_body.as_ref(),
+        spec,
     )
     .await?
     else {
         return Ok(None);
     };
-    let body_json = input.effective_body_json(body_json);
+    let body_json = input.effective_body_json(effective_input_body.as_ref());
 
     let Some((mut source, _)) = build_local_video_create_candidate_attempt_source(
         state,
@@ -220,7 +252,14 @@ pub(crate) async fn maybe_build_sync_local_video_decision_payload(
 
     while let Some(attempt) = source.next_attempt().await? {
         if let Some(payload) = maybe_build_local_video_create_decision_payload_for_candidate(
-            state, parts, body_json, trace_id, &input, attempt, spec,
+            state,
+            parts,
+            body_json,
+            body_base64,
+            trace_id,
+            &input,
+            attempt,
+            spec,
         )
         .await?
         {
@@ -235,19 +274,27 @@ async fn build_local_sync_plan_and_reports(
     state: &AppState,
     parts: &http::request::Parts,
     body_json: &serde_json::Value,
+    body_base64: Option<&str>,
     trace_id: &str,
     decision: &GatewayControlDecision,
     spec: LocalVideoCreateSpec,
 ) -> Result<Vec<AiSyncAttempt>, GatewayError> {
     let spec_metadata = local_video_create_spec_metadata(spec);
+    let effective_input_body =
+        resolve_effective_video_request_body_json(parts, body_json, body_base64);
     let Some(input) = resolve_local_video_create_decision_input(
-        state, parts, trace_id, decision, body_json, spec,
+        state,
+        parts,
+        trace_id,
+        decision,
+        effective_input_body.as_ref(),
+        spec,
     )
     .await?
     else {
         return Ok(Vec::new());
     };
-    let body_json = input.effective_body_json(body_json);
+    let body_json = input.effective_body_json(effective_input_body.as_ref());
 
     let Some((mut source, _)) = build_local_video_create_candidate_attempt_source(
         state,
@@ -265,7 +312,14 @@ async fn build_local_sync_plan_and_reports(
     let mut plans = Vec::new();
     while let Some(attempt) = source.next_attempt().await? {
         let Some(payload) = maybe_build_local_video_create_decision_payload_for_candidate(
-            state, parts, body_json, trace_id, &input, attempt, spec,
+            state,
+            parts,
+            body_json,
+            body_base64,
+            trace_id,
+            &input,
+            attempt,
+            spec,
         )
         .await?
         else {

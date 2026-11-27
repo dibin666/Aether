@@ -6,6 +6,7 @@ use serde_json::Value;
 use crate::auth::{
     build_claude_passthrough_headers, build_complete_passthrough_headers_with_auth,
     build_openai_passthrough_headers, build_passthrough_headers, ensure_upstream_auth_header,
+    DEFAULT_ANTHROPIC_VERSION,
 };
 use crate::claude_code::build_claude_code_passthrough_headers;
 use crate::headers::force_identity_accept_encoding;
@@ -177,13 +178,24 @@ pub fn build_standard_plan_fallback_headers(
             Some((auth_header, auth_value))
                 if input.provider_api_format == input.client_api_format =>
             {
-                build_complete_passthrough_headers_with_auth(
+                let mut built = build_complete_passthrough_headers_with_auth(
                     input.request_headers,
                     auth_header,
                     auth_value,
                     input.extra_headers,
                     input.content_type,
-                )
+                );
+                if input.provider_api_format.starts_with("claude:")
+                    && !built
+                        .keys()
+                        .any(|key| key.eq_ignore_ascii_case("anthropic-version"))
+                {
+                    built.insert(
+                        "anthropic-version".to_string(),
+                        DEFAULT_ANTHROPIC_VERSION.to_string(),
+                    );
+                }
+                built
             }
             Some((auth_header, auth_value)) if input.provider_api_format.starts_with("claude:") => {
                 build_claude_passthrough_headers(
@@ -337,13 +349,24 @@ pub fn build_standard_provider_request_headers(
             input.upstream_is_stream,
         )
     } else if input.same_format {
-        build_complete_passthrough_headers_with_auth(
+        let mut built = build_complete_passthrough_headers_with_auth(
             input.headers,
             input.auth_header,
             input.auth_value,
             input.extra_headers,
             Some("application/json"),
-        )
+        );
+        if input.provider_api_format.starts_with("claude:")
+            && !built
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("anthropic-version"))
+        {
+            built.insert(
+                "anthropic-version".to_string(),
+                DEFAULT_ANTHROPIC_VERSION.to_string(),
+            );
+        }
+        built
     } else if input.provider_api_format.starts_with("claude:") {
         build_claude_passthrough_headers(
             input.headers,

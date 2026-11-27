@@ -49,13 +49,21 @@ pub(crate) fn admin_provider_model_test_capabilities_payload(
 ) -> Value {
     let provider_type = provider_type.trim();
     let model_id = model_id.trim();
-    let is_grok_image_edit =
-        provider_type.eq_ignore_ascii_case("grok") && model_id == GROK_IMAGE_EDIT_MODEL_ID;
+    let is_grok = provider_type.eq_ignore_ascii_case("grok");
+    let is_grok_image_edit = is_grok && model_id == GROK_IMAGE_EDIT_MODEL_ID;
+    let supports_generation = if is_grok { !is_grok_image_edit } else { true };
+    let supports_edit = if is_grok {
+        is_grok_image_edit
+    } else {
+        // OpenAI / compatible image endpoints support /v1/images/edits across gpt-image-*,
+        // chatgpt-image-*, and dall-e-2, while dall-e-3 only supports /v1/images/generations.
+        !model_id.eq_ignore_ascii_case("dall-e-3")
+    };
     let openai_image = if supports_image_generation {
         Some(json!({
             "max_generation_count": admin_provider_openai_image_test_capability(provider_type, Some(model_id)).max_generation_count,
-            "supports_generation": !is_grok_image_edit,
-            "supports_edit": is_grok_image_edit,
+            "supports_generation": supports_generation,
+            "supports_edit": supports_edit,
         }))
     } else {
         None
@@ -116,6 +124,26 @@ mod tests {
         let payload = admin_provider_model_test_capabilities_payload("openai", "dall-e-3", true);
 
         assert_eq!(payload["openai:image"]["max_generation_count"], 1);
+        assert_eq!(payload["openai:image"]["supports_generation"], true);
+        assert_eq!(payload["openai:image"]["supports_edit"], false);
+    }
+
+    #[test]
+    fn gpt_image_models_expose_both_generation_and_edit_capabilities() {
+        for model in [
+            "gpt-image-1.5",
+            "gpt-image-2",
+            "chatgpt-image-latest",
+            "dall-e-2",
+        ] {
+            let payload = admin_provider_model_test_capabilities_payload("openai", model, true);
+
+            assert_eq!(
+                payload["openai:image"]["supports_generation"], true,
+                "{model}"
+            );
+            assert_eq!(payload["openai:image"]["supports_edit"], true, "{model}");
+        }
     }
 
     #[test]

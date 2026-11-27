@@ -16,9 +16,15 @@ pub(crate) async fn hydrate_openai_response_history(
     provider_api_format: &str,
     history_scope: &str,
 ) -> Result<(), GatewayError> {
-    if normalize_api_format_alias(client_api_format) != "openai:responses"
-        || normalize_api_format_alias(provider_api_format) != "openai:chat"
-    {
+    let normalized_client = normalize_api_format_alias(client_api_format);
+    let normalized_provider = normalize_api_format_alias(provider_api_format);
+    if !matches!(
+        normalized_client.as_str(),
+        "openai:responses" | "openai:responses:compact"
+    ) || matches!(
+        normalized_provider.as_str(),
+        "openai:responses" | "openai:responses:compact"
+    ) {
         return Ok(());
     }
     let Some(previous_response_id) = request

@@ -15,6 +15,10 @@ const OPENAI_SEARCH_MODEL_DIRECTIVE_SUFFIXES: [&str; 7] =
     ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 pub const CROSS_PROVIDER_MODEL_DIRECTIVE_SUFFIXES: [&str; 5] =
     ["low", "medium", "high", "xhigh", "max"];
+pub const CLAUDE_MODEL_DIRECTIVE_SUFFIXES: [&str; 6] =
+    ["low", "medium", "high", "xhigh", "max", "fast"];
+pub const GEMINI_MODEL_DIRECTIVE_SUFFIXES: [&str; 7] =
+    ["minimal", "low", "medium", "high", "xhigh", "max", "fast"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelDirective {
@@ -115,9 +119,29 @@ impl ReasoningEffort {
 
     pub fn as_gemini_level_value(self) -> &'static str {
         match self {
-            Self::None | Self::Minimal | Self::Low => "low",
+            Self::None | Self::Minimal => "minimal",
+            Self::Low => "low",
             Self::Medium => "medium",
-            Self::High | Self::XHigh | Self::Max => "high",
+            Self::High => "high",
+            Self::XHigh | Self::Max => "xhigh",
+        }
+    }
+
+    pub fn as_gemini_level_value_for_model(self, provider_model: &str) -> &'static str {
+        let is_gemini_4_or_newer =
+            gemini_model_major_version(provider_model).is_some_and(|v| v >= 4);
+        match self {
+            Self::None | Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh | Self::Max => {
+                if is_gemini_4_or_newer {
+                    "xhigh"
+                } else {
+                    "high"
+                }
+            }
         }
     }
 
@@ -155,6 +179,30 @@ impl ServiceTier {
     pub fn as_openai_value(self) -> &'static str {
         match self {
             Self::Priority => "priority",
+        }
+    }
+
+    pub fn as_openai_value_for_model(self, provider_model: &str) -> &'static str {
+        match self {
+            Self::Priority => {
+                if openai_model_uses_fast_service_tier(provider_model) {
+                    "fast"
+                } else {
+                    "priority"
+                }
+            }
+        }
+    }
+
+    pub fn as_claude_speed_value(self) -> &'static str {
+        match self {
+            Self::Priority => "fast",
+        }
+    }
+
+    pub fn as_gemini_service_tier_value(self) -> &'static str {
+        match self {
+            Self::Priority => "PRIORITY",
         }
     }
 }
@@ -366,7 +414,12 @@ pub fn apply_model_directive_overrides_from_model(
                 if is_openai_search {
                     continue;
                 }
-                apply_service_tier_override(&mut patched_body, provider_api_format, *tier)?;
+                apply_service_tier_override(
+                    &mut patched_body,
+                    provider_api_format,
+                    provider_model,
+                    *tier,
+                )?;
                 applied_override = true;
             }
         }
@@ -403,7 +456,7 @@ pub fn default_model_directive_mapping_patch(
             effort,
         )?,
         ModelOverride::ServiceTier(tier) => {
-            apply_service_tier_override(&mut patch, provider_api_format, tier)?
+            apply_service_tier_override(&mut patch, provider_api_format, provider_model, tier)?
         }
     }
     Some(patch)
@@ -415,7 +468,8 @@ pub fn default_model_directive_suffixes(provider_api_format: &str) -> &'static [
             &OPENAI_MODEL_DIRECTIVE_SUFFIXES
         }
         "openai:search" => &OPENAI_SEARCH_MODEL_DIRECTIVE_SUFFIXES,
-        "claude:messages" | "gemini:generate_content" => &CROSS_PROVIDER_MODEL_DIRECTIVE_SUFFIXES,
+        "claude:messages" => &CLAUDE_MODEL_DIRECTIVE_SUFFIXES,
+        "gemini:generate_content" => &GEMINI_MODEL_DIRECTIVE_SUFFIXES,
         _ => &[],
     }
 }
@@ -498,14 +552,32 @@ fn apply_reasoning_effort_override(
 fn apply_service_tier_override(
     provider_request_body: &mut Value,
     provider_api_format: &str,
+    provider_model: &str,
     tier: ServiceTier,
 ) -> Option<()> {
     match crate::normalize_api_format_alias(provider_api_format).as_str() {
         "openai:chat" | "openai:responses" | "openai:responses:compact" => set_object_string(
             provider_request_body,
             "service_tier",
-            tier.as_openai_value(),
+            tier.as_openai_value_for_model(provider_model),
         ),
+        "claude:messages" => {
+            set_object_string(provider_request_body, "speed", tier.as_claude_speed_value())
+        }
+        "gemini:generate_content" => {
+            let key = if provider_request_body.as_object().is_some_and(|obj| {
+                obj.contains_key("service_tier") || obj.contains_key("generation_config")
+            }) {
+                "service_tier"
+            } else {
+                "serviceTier"
+            };
+            set_object_string(
+                provider_request_body,
+                key,
+                tier.as_gemini_service_tier_value(),
+            )
+        }
         _ => None,
     }
 }
@@ -608,15 +680,16 @@ fn gemini_reasoning_effort_config(
     thinking_key: &str,
 ) -> Value {
     if gemini_model_uses_thinking_level(provider_model) {
+        let level = effort.as_gemini_level_value_for_model(provider_model);
         if thinking_key == "thinking_config" {
             return json!({
                 "include_thoughts": true,
-                "thinking_level": effort.as_gemini_level_value(),
+                "thinking_level": level,
             });
         }
         return json!({
             "includeThoughts": true,
-            "thinkingLevel": effort.as_gemini_level_value(),
+            "thinkingLevel": level,
         });
     }
 
@@ -634,26 +707,67 @@ fn gemini_reasoning_effort_config(
 
 pub fn claude_model_uses_adaptive_effort(model: &str) -> bool {
     let model = model.trim().to_ascii_lowercase().replace(['.', '_'], "-");
-    model.contains("mythos")
-        || model.contains("opus-4-7")
-        || model.contains("opus-4-6")
-        || model.contains("sonnet-4-6")
+    let segment = model.rsplit('/').next().unwrap_or(model.as_str());
+    if segment.contains("mythos")
+        || segment.contains("fable")
+        || segment.contains("opus-4-7")
+        || segment.contains("opus-4-6")
+        || segment.contains("sonnet-4-6")
+    {
+        return true;
+    }
+    for prefix in [
+        "claude-opus-",
+        "claude-sonnet-",
+        "claude-haiku-",
+        "claude-",
+        "opus-",
+        "sonnet-",
+        "haiku-",
+    ] {
+        if let Some(rest) = segment.strip_prefix(prefix) {
+            if let Some(major) = rest
+                .split('-')
+                .next()
+                .and_then(|part| part.parse::<u32>().ok())
+            {
+                if major >= 5 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn gemini_model_uses_thinking_level(model: &str) -> bool {
     gemini_model_supports_mixed_tools(model)
 }
 
-pub(crate) fn gemini_model_supports_mixed_tools(model: &str) -> bool {
+fn gemini_model_major_version(model: &str) -> Option<u32> {
     model
         .trim()
         .to_ascii_lowercase()
         .split('/')
-        .any(|part| part.starts_with("gemini-3"))
+        .find_map(|part| {
+            let rest = part.strip_prefix("gemini-")?;
+            let major_str = rest.split(['.', '-', '_']).next()?;
+            major_str.parse::<u32>().ok()
+        })
+}
+
+pub(crate) fn gemini_model_supports_mixed_tools(model: &str) -> bool {
+    gemini_model_major_version(model).is_some_and(|major| major >= 3)
 }
 
 pub fn openai_model_supports_max_reasoning_effort(model: &str) -> bool {
     is_openai_gpt_5_6_family(model)
+}
+
+pub fn openai_model_uses_fast_service_tier(model: &str) -> bool {
+    let normalized = model.trim().to_ascii_lowercase().replace('_', "-");
+    let model = normalized.rsplit('/').next().unwrap_or_default();
+    openai_gpt_model_version(model).is_some_and(|(major, _)| major >= 6)
 }
 
 pub fn openai_model_supports_prompt_cache_options(model: &str) -> bool {
@@ -677,7 +791,7 @@ pub fn reasoning_effort_supported_for_model(
                 OpenAiModelIdentity::Opaque => true,
             }
         }
-        "claude:messages" | "gemini:generate_content" => matches!(
+        "claude:messages" => matches!(
             effort,
             ReasoningEffort::Low
                 | ReasoningEffort::Medium
@@ -685,6 +799,23 @@ pub fn reasoning_effort_supported_for_model(
                 | ReasoningEffort::XHigh
                 | ReasoningEffort::Max
         ),
+        "gemini:generate_content" => match effort {
+            ReasoningEffort::Minimal => {
+                let normalized = provider_model
+                    .trim()
+                    .to_ascii_lowercase()
+                    .replace(['.', '_'], "-");
+                let segment = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
+                segment.contains("flash")
+                    || gemini_model_major_version(provider_model).is_some_and(|v| v >= 4)
+            }
+            ReasoningEffort::Low
+            | ReasoningEffort::Medium
+            | ReasoningEffort::High
+            | ReasoningEffort::XHigh
+            | ReasoningEffort::Max => true,
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -762,14 +893,18 @@ fn openai_gpt_model_identity_is_concrete(model: &str) -> bool {
             variant.chars().all(|character| character.is_ascii_digit())
                 || matches!(
                     variant,
-                    "audio"
+                    "astra"
+                        | "audio"
                         | "chat"
                         | "codex"
+                        | "luna"
                         | "mini"
                         | "nano"
                         | "pro"
                         | "realtime"
                         | "search"
+                        | "sol"
+                        | "spark"
                         | "turbo"
                         | "vision"
                 )
@@ -1252,7 +1387,7 @@ mod tests {
             &mut claude,
             "claude:messages",
             "claude-sonnet-4-5",
-            "gpt-5.4-fast-xhigh",
+            "gpt-5.4-fast-minimal",
         )
         .is_none());
         assert_eq!(claude, original);

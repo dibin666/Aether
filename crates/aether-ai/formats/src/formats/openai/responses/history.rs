@@ -286,7 +286,7 @@ fn history_conversion_enabled(report_context: &Value) -> bool {
         && report_context
             .get("provider_api_format")
             .and_then(Value::as_str)
-            .is_some_and(|format| format.eq_ignore_ascii_case("openai:chat"))
+            .is_some_and(|format| !format.eq_ignore_ascii_case("openai:responses"))
 }
 
 pub(crate) fn expand_previous_response_for_chat(

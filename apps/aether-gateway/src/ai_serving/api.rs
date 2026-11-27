@@ -168,6 +168,12 @@ pub(crate) fn aggregate_gemini_stream_sync_response(body: &[u8]) -> Option<serde
     aether_ai_formats::api::aggregate_gemini_stream_sync_response(body)
 }
 
+pub(crate) fn aggregate_gemini_interactions_stream_sync_response(
+    body: &[u8],
+) -> Option<serde_json::Value> {
+    aether_ai_formats::api::aggregate_gemini_interactions_stream_sync_response(body)
+}
+
 pub(crate) fn gemini_generate_content_response_has_visible_output(
     body: &serde_json::Value,
 ) -> bool {

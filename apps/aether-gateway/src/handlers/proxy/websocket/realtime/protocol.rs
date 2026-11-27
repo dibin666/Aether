@@ -32,6 +32,57 @@ impl RealtimeProtocolError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RealtimeWsTarget {
+    pub(super) model: Option<String>,
+    pub(super) call_id: Option<String>,
+    pub(super) intent: Option<String>,
+}
+
+pub(super) fn parse_realtime_ws_target(
+    query: Option<&str>,
+) -> Result<RealtimeWsTarget, RealtimeProtocolError> {
+    let mut model = None;
+    let mut call_id = None;
+    let mut intent = None;
+    for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        if name.eq_ignore_ascii_case("model") {
+            if model.is_some() {
+                return Err(RealtimeProtocolError::InvalidModelQuery);
+            }
+            validate_model(value.as_ref())?;
+            model = Some(value.into_owned());
+        } else if name.eq_ignore_ascii_case("call_id") {
+            if call_id.is_some() {
+                return Err(RealtimeProtocolError::InvalidModelQuery);
+            }
+            let trimmed = value.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > MAX_MODEL_BYTES
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err(RealtimeProtocolError::InvalidModelQuery);
+            }
+            call_id = Some(trimmed.to_string());
+        } else if name.eq_ignore_ascii_case("intent") {
+            if intent.is_some() || !value.eq_ignore_ascii_case("transcription") {
+                return Err(RealtimeProtocolError::InvalidModelQuery);
+            }
+            intent = Some("transcription".to_string());
+        } else if query_parameter_is_sensitive(name.as_ref()) {
+            return Err(RealtimeProtocolError::InvalidModelQuery);
+        }
+    }
+    if model.is_none() && call_id.is_none() && intent.is_none() {
+        return Err(RealtimeProtocolError::InvalidModelQuery);
+    }
+    Ok(RealtimeWsTarget {
+        model,
+        call_id,
+        intent,
+    })
+}
+
 pub(super) fn model_from_query(query: Option<&str>) -> Result<String, RealtimeProtocolError> {
     let mut model = None;
     for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
@@ -171,7 +222,7 @@ fn json_u64(value: Option<&Value>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{model_from_query, RealtimeUsageObserver};
+    use super::{model_from_query, parse_realtime_ws_target, RealtimeUsageObserver};
 
     #[test]
     fn model_query_requires_one_bounded_model_and_ignores_safe_hints() {
@@ -183,6 +234,21 @@ mod tests {
         assert!(model_from_query(Some("model=a&MODEL=b")).is_err());
         assert!(model_from_query(Some("model=a&key=secret")).is_err());
         assert!(model_from_query(Some(format!("model={}", "x".repeat(257)).as_str())).is_err());
+    }
+
+    #[test]
+    fn target_query_accepts_call_id_and_transcription_intent() {
+        let sideband = parse_realtime_ws_target(Some("call_id=rtc_123")).expect("call_id");
+        assert_eq!(sideband.call_id.as_deref(), Some("rtc_123"));
+        assert_eq!(sideband.model, None);
+
+        let transcription =
+            parse_realtime_ws_target(Some("intent=transcription")).expect("transcription");
+        assert_eq!(transcription.intent.as_deref(), Some("transcription"));
+        assert_eq!(transcription.model, None);
+
+        assert!(parse_realtime_ws_target(Some("call_id=")).is_err());
+        assert!(parse_realtime_ws_target(Some("intent=other")).is_err());
     }
 
     #[test]

@@ -46,6 +46,8 @@ pub(super) struct LocalOpenAiImageCandidatePayloadParts {
     pub(super) provider_api_format: String,
     pub(super) provider_request_headers: BTreeMap<String, String>,
     pub(super) provider_request_body: Value,
+    pub(super) provider_request_body_base64: Option<String>,
+    pub(super) content_type: Option<String>,
     pub(super) upstream_url: String,
     pub(super) input_summary: Value,
     pub(super) transport_profile: Option<ResolvedTransportProfile>,
@@ -187,53 +189,110 @@ pub(super) async fn resolve_local_openai_image_candidate_payload_parts(
             spec_metadata.require_streaming && candidate.supports_streaming,
             false,
         );
-    let provider_request_body = if is_chatgpt_web {
-        Some(
-            match build_chatgpt_web_image_request_body(parts, body_json, body_base64) {
-                Ok(body) => body,
-                Err(err) => err.to_error_json(),
-            },
-        )
-    } else if is_codex {
-        build_codex_openai_image_api_provider_request_body(
-            &normalized_request,
-            Some(prepared_candidate.mapped_model.as_str()),
-            upstream_is_stream,
-        )
-    } else if is_grok {
-        Some(build_openai_image_provider_request_body(
-            &normalized_request,
-        ))
-    } else {
-        build_openai_image_api_provider_request_body(
-            &normalized_request,
-            Some(prepared_candidate.mapped_model.as_str()),
-            upstream_is_stream,
-        )
-    };
-    let Some(mut provider_request_body) = provider_request_body else {
-        mark_skipped_local_openai_image_candidate_with_failure_diagnostic(
-            state,
-            input,
-            trace_id,
-            candidate,
-            attempt.candidate_index,
-            &attempt.candidate_id,
-            "provider_request_body_missing",
-            CandidateFailureDiagnostic::provider_request_body_missing(
-                spec_metadata.api_format,
-                spec_metadata.api_format,
-                "codex_openai_images_request_contract",
-            ),
-        )
-        .await;
-        return None;
-    };
-    apply_xai_upstream_payload_edits(
-        &mut provider_request_body,
-        transport.provider.provider_type.as_str(),
-        provider_api_format,
-    );
+    let is_raw_standard_multipart = !is_chatgpt_web
+        && !is_codex
+        && !is_grok
+        && !upstream_is_stream
+        && body_base64
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+        && parts
+            .headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.to_ascii_lowercase().contains("multipart/form-data"))
+        && !crate::ai_serving::transport::body_rules_apply_to_non_json_upload(
+            transport.endpoint.body_rules.as_ref(),
+            Some(effective_headers),
+            parts
+                .headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            body_base64,
+        );
+
+    let (provider_request_body, provider_request_body_base64, request_content_type) =
+        if is_raw_standard_multipart {
+            use base64::Engine as _;
+            let orig_content_type = parts
+                .headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("multipart/form-data");
+            let mut raw_b64 = body_base64.unwrap_or_default().trim().to_string();
+            let raw_model_changed = normalized_request
+                .requested_model
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                != prepared_candidate.mapped_model.trim();
+            if raw_model_changed {
+                if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&raw_b64) {
+                    if let Ok(rewritten) = crate::ai_serving::replace_multipart_text_field(
+                        orig_content_type,
+                        &decoded,
+                        "model",
+                        prepared_candidate.mapped_model.as_str(),
+                    ) {
+                        raw_b64 = base64::engine::general_purpose::STANDARD.encode(rewritten);
+                    }
+                }
+            }
+            (
+                Value::Null,
+                Some(raw_b64),
+                Some(orig_content_type.to_string()),
+            )
+        } else {
+            let provider_request_body = if is_chatgpt_web {
+                Some(
+                    match build_chatgpt_web_image_request_body(parts, body_json, body_base64) {
+                        Ok(body) => body,
+                        Err(err) => err.to_error_json(),
+                    },
+                )
+            } else if is_codex {
+                build_codex_openai_image_api_provider_request_body(
+                    &normalized_request,
+                    Some(prepared_candidate.mapped_model.as_str()),
+                    upstream_is_stream,
+                )
+            } else if is_grok {
+                Some(build_openai_image_provider_request_body(
+                    &normalized_request,
+                ))
+            } else {
+                build_openai_image_api_provider_request_body(
+                    &normalized_request,
+                    Some(prepared_candidate.mapped_model.as_str()),
+                    upstream_is_stream,
+                )
+            };
+            let Some(mut provider_request_body) = provider_request_body else {
+                mark_skipped_local_openai_image_candidate_with_failure_diagnostic(
+                    state,
+                    input,
+                    trace_id,
+                    candidate,
+                    attempt.candidate_index,
+                    &attempt.candidate_id,
+                    "provider_request_body_missing",
+                    CandidateFailureDiagnostic::provider_request_body_missing(
+                        spec_metadata.api_format,
+                        spec_metadata.api_format,
+                        "codex_openai_images_request_contract",
+                    ),
+                )
+                .await;
+                return None;
+            };
+            apply_xai_upstream_payload_edits(
+                &mut provider_request_body,
+                transport.provider.provider_type.as_str(),
+                provider_api_format,
+            );
+            (provider_request_body, None, None)
+        };
     let Some(mut provider_request_headers) = (if is_grok {
         build_grok_browser_headers(GrokHeaderInput {
             transport,
@@ -280,6 +339,18 @@ pub(super) async fn resolve_local_openai_image_candidate_payload_parts(
         .await;
         return None;
     };
+    if let Some(multipart_content_type) = effective_headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .filter(|_| provider_request_body_base64.is_some())
+    {
+        provider_request_headers.insert(
+            "content-type".to_string(),
+            multipart_content_type.to_string(),
+        );
+    }
     if is_chatgpt_web {
         provider_request_headers.insert("x-aether-chatgpt-web-image".to_string(), "1".to_string());
     } else if is_grok {
@@ -323,6 +394,8 @@ pub(super) async fn resolve_local_openai_image_candidate_payload_parts(
         provider_api_format: spec_metadata.api_format.to_string(),
         provider_request_headers,
         provider_request_body,
+        provider_request_body_base64,
+        content_type: request_content_type,
         upstream_url,
         input_summary,
         transport_profile,
@@ -537,6 +610,8 @@ async fn resolve_local_openai_image_to_gemini_candidate_payload_parts(
         provider_api_format: provider_api_format.to_string(),
         provider_request_headers: resolved_headers.headers,
         provider_request_body: converted.body_json,
+        provider_request_body_base64: None,
+        content_type: None,
         upstream_url,
         input_summary: converted.summary_json,
         transport_profile: None,

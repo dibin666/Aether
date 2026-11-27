@@ -1,5 +1,4 @@
-use serde_json::Value;
-use serde_json::{json, Map};
+use serde_json::{Map, Value};
 
 use crate::formats::openai::embedding::request::namespace_extensions;
 use crate::protocol::canonical::{
@@ -27,11 +26,8 @@ pub(crate) fn from_namespace(
     let mut embeddings = Vec::new();
     for (fallback_index, item) in data.iter().enumerate() {
         let item_object = item.as_object()?;
-        let values = item_object.get("embedding")?.as_array()?;
-        let embedding = values
-            .iter()
-            .map(Value::as_f64)
-            .collect::<Option<Vec<_>>>()?;
+        let raw_value = item_object.get("embedding")?;
+        let (embedding, raw_embedding) = parse_embedding_vector_value(raw_value)?;
         embeddings.push(CanonicalEmbedding {
             index: item_object
                 .get("index")
@@ -39,6 +35,7 @@ pub(crate) fn from_namespace(
                 .and_then(|value| usize::try_from(value).ok())
                 .unwrap_or(fallback_index),
             embedding,
+            raw_embedding,
             extensions: namespace_extensions(
                 namespace,
                 item_object,
@@ -83,7 +80,7 @@ pub(crate) fn to_openai_like(canonical: &CanonicalEmbeddingResponse, namespace: 
                     let mut item = Map::new();
                     item.insert("object".to_string(), Value::String("embedding".to_string()));
                     item.insert("index".to_string(), Value::from(embedding.index as u64));
-                    item.insert("embedding".to_string(), json!(embedding.embedding));
+                    item.insert("embedding".to_string(), embedding.embedding_value());
                     item.extend(namespace_extension_object(
                         &embedding.extensions,
                         namespace,
@@ -103,4 +100,30 @@ pub(crate) fn to_openai_like(canonical: &CanonicalEmbeddingResponse, namespace: 
         &response,
     ));
     Value::Object(response)
+}
+
+pub(crate) fn parse_embedding_vector_value(value: &Value) -> Option<(Vec<f64>, Option<Value>)> {
+    match value {
+        Value::String(encoded) => {
+            if encoded.trim().is_empty() {
+                None
+            } else {
+                Some((Vec::new(), Some(Value::String(encoded.clone()))))
+            }
+        }
+        Value::Array(items) if !items.is_empty() => {
+            if let Some(floats) = items.iter().map(Value::as_f64).collect::<Option<Vec<_>>>() {
+                return Some((floats, None));
+            }
+            let is_non_float_supported = items.iter().all(|item| match item {
+                Value::Number(num) => num.is_i64() || num.is_u64(),
+                Value::Array(nested) => {
+                    !nested.is_empty() && nested.iter().all(|v| v.as_f64().is_some())
+                }
+                _ => false,
+            });
+            is_non_float_supported.then(|| (Vec::new(), Some(Value::Array(items.clone()))))
+        }
+        _ => None,
+    }
 }

@@ -100,6 +100,29 @@
       </div>
 
       <div
+        v-if="testModeOptions.length > 1"
+        class="space-y-2"
+      >
+        <div class="text-sm font-medium text-foreground">
+          {{ t('ui.mode') || 'Test Mode' }}
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <button
+            v-for="modeOption in testModeOptions"
+            :key="modeOption.value"
+            type="button"
+            class="rounded-md border px-3 py-1.5 text-xs font-medium transition-colors"
+            :class="selectedTestMode === modeOption.value
+              ? 'border-primary bg-primary/10 text-primary'
+              : 'border-border/60 text-muted-foreground hover:bg-muted/40'"
+            @click="emit('selectTestMode', modeOption.value)"
+          >
+            {{ modeOption.label }}
+          </button>
+        </div>
+      </div>
+
+      <div
         v-if="showKeySelector"
         class="space-y-2"
       >
@@ -812,7 +835,7 @@ import { useDarkMode } from '@/composables/useDarkMode'
 import {
   formatModelTestDiagnostic,
 } from './model-test-request'
-import type { ModelTestImagePreview } from './model-test-request'
+import type { ModelTestImagePreview, ModelTestModeOption } from './model-test-request'
 import {
   deriveSummaryFromAttempts,
   detailTabs,
@@ -874,6 +897,8 @@ const props = defineProps<{
   keyOptions?: TestKeyOption[]
   selectedKeyIds?: string[]
   keyOptionsLoading?: boolean
+  testModeOptions?: ModelTestModeOption[]
+  selectedTestMode?: string
   startDisabled?: boolean
 }>()
 
@@ -883,6 +908,7 @@ const emit = defineEmits<{
   start: []
   selectEndpoint: [endpointId: string]
   selectModelMapping: [modelName: string]
+  selectTestMode: [mode: string]
   'update:selectedKeyIds': [value: string[]]
   'update:requestHeadersDraft': [value: string]
   'update:requestBodyDraft': [value: string]
@@ -891,6 +917,8 @@ const emit = defineEmits<{
 const { t } = useI18n()
 
 const endpoints = computed(() => props.endpoints ?? [])
+const testModeOptions = computed(() => props.testModeOptions ?? [])
+const selectedTestMode = computed(() => props.selectedTestMode || 'default')
 const modelMappingOptions = computed(() => props.modelMappingOptions ?? [])
 const keyOptions = computed(() => props.keyOptions ?? [])
 const selectedKeyIds = computed(() => props.selectedKeyIds ?? [])

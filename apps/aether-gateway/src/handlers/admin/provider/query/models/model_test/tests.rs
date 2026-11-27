@@ -982,7 +982,7 @@ fn provider_query_transcription_test_builds_five_second_wav_multipart() {
 
     let boundary = "model-test-boundary";
     let (body, preview) =
-        provider_query_build_transcription_test_multipart("whisper-test", boundary);
+        provider_query_build_transcription_test_multipart("whisper-test", boundary, None);
     let metadata = crate::ai_serving::parse_openai_transcription_request(
         Some(&format!("multipart/form-data; boundary={boundary}")),
         &body,
@@ -1075,7 +1075,7 @@ fn provider_query_test_adapter_routes_fixed_provider_endpoint_types() {
     );
     assert_eq!(
         provider_query_test_adapter_for_provider_api_format("custom", "openai:video"),
-        None
+        Some(ProviderQueryTestAdapter::OpenAiVideo)
     );
     assert_eq!(
         provider_query_test_adapter_for_provider_api_format("custom", "openai:transcription"),
@@ -1083,11 +1083,19 @@ fn provider_query_test_adapter_routes_fixed_provider_endpoint_types() {
     );
     assert_eq!(
         provider_query_test_adapter_for_provider_api_format("custom", "gemini:video"),
-        None
+        Some(ProviderQueryTestAdapter::GeminiVideo)
     );
     assert_eq!(
         provider_query_test_adapter_for_provider_api_format("gemini", "gemini:files"),
-        None
+        Some(ProviderQueryTestAdapter::GeminiFiles)
+    );
+    assert_eq!(
+        provider_query_test_adapter_for_provider_api_format("openai", "openai:realtime"),
+        Some(ProviderQueryTestAdapter::OpenAiRealtime)
+    );
+    assert_eq!(
+        provider_query_test_adapter_for_provider_api_format("codex", "codex:live"),
+        Some(ProviderQueryTestAdapter::CodexLive)
     );
 }
 

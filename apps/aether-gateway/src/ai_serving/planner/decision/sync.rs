@@ -95,6 +95,7 @@ impl AiSyncDecisionPathPort for GatewaySyncDecisionPathPort<'_> {
                     self.state,
                     self.parts,
                     self.body_json,
+                    self.body_base64,
                     self.trace_id,
                     self.decision,
                     self.plan_kind,

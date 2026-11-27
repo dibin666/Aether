@@ -39,6 +39,21 @@ pub const GEMINI_INTERACTIONS_SYNC_PLAN_KIND: &str = "gemini_interactions_sync";
 pub const GEMINI_DECISIONS_SYNC_PLAN_KIND: &str = "gemini_decisions_sync";
 pub const OPENAI_DECISIONS_SYNC_PLAN_KIND: &str = "openai_decisions_sync";
 pub const SYSTEMONE_DECISIONS_SYNC_PLAN_KIND: &str = "systemone_decisions_sync";
+pub const CLAUDE_RESOURCE_SYNC_PLAN_KIND: &str = "claude_resource_sync";
+pub const CLAUDE_RESOURCE_STREAM_PLAN_KIND: &str = "claude_resource_stream";
+pub const OPENAI_RESPONSES_RESOURCE_SYNC_PLAN_KIND: &str = "openai_responses_resource_sync";
+pub const OPENAI_RESPONSES_RESOURCE_STREAM_PLAN_KIND: &str = "openai_responses_resource_stream";
+pub const OPENAI_CHAT_RESOURCE_SYNC_PLAN_KIND: &str = "openai_chat_resource_sync";
+pub const OPENAI_REALTIME_RESOURCE_SYNC_PLAN_KIND: &str = "openai_realtime_resource_sync";
+pub const OPENAI_IMAGE_RESOURCE_SYNC_PLAN_KIND: &str = "openai_image_resource_sync";
+pub const OPENAI_TRANSCRIPTION_RESOURCE_SYNC_PLAN_KIND: &str = "openai_transcription_resource_sync";
+pub const OPENAI_VIDEO_RESOURCE_SYNC_PLAN_KIND: &str = "openai_video_resource_sync";
+pub const GEMINI_RESOURCE_SYNC_PLAN_KIND: &str = "gemini_resource_sync";
+pub const GEMINI_EMBEDDING_RESOURCE_SYNC_PLAN_KIND: &str = "gemini_embedding_resource_sync";
+pub const GEMINI_INTERACTIONS_RESOURCE_SYNC_PLAN_KIND: &str = "gemini_interactions_resource_sync";
+pub const GEMINI_INTERACTIONS_RESOURCE_STREAM_PLAN_KIND: &str =
+    "gemini_interactions_resource_stream";
+pub const GEMINI_VIDEO_RESOURCE_SYNC_PLAN_KIND: &str = "gemini_video_resource_sync";
 pub const CLAUDE_CLI_SYNC_PLAN_KIND: &str = "claude_cli_sync";
 pub const GEMINI_CLI_SYNC_PLAN_KIND: &str = "gemini_cli_sync";
 

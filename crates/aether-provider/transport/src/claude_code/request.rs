@@ -49,8 +49,26 @@ pub fn build_claude_code_passthrough_headers(
         out.insert("anthropic-beta".to_string(), incoming_beta_values.join(","));
     }
 
+    let incoming_anthropic_version = headers
+        .get("anthropic-version")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| crate::auth::anthropic_version_uses_2026_10_21(value))
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            extra_headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("anthropic-version"))
+                .map(|(_, value)| value.trim())
+                .filter(|value| crate::auth::anthropic_version_uses_2026_10_21(value))
+                .map(ToOwned::to_owned)
+        });
+
     let profile = current_claude_code_transport_identity_profile();
     profile.apply_fixed_headers(&mut out, stream);
+    if let Some(version) = incoming_anthropic_version {
+        out.insert("anthropic-version".to_string(), version);
+    }
     profile.apply_beta_policy(&mut out, None);
 
     out
@@ -65,11 +83,20 @@ pub fn finalize_claude_code_request_identity(
     operation: Option<aether_ai_formats::ApiOperation>,
 ) {
     let accept = headers.get("accept").cloned();
+    let incoming_anthropic_version = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("anthropic-version"))
+        .map(|(_, value)| value.trim())
+        .filter(|value| crate::auth::anthropic_version_uses_2026_10_21(value))
+        .map(ToOwned::to_owned);
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false)
         || accept
             .as_deref()
             .is_some_and(|v| v.contains("text/event-stream"));
     profile.apply_fixed_headers(headers, stream);
+    if let Some(version) = incoming_anthropic_version {
+        headers.insert("anthropic-version".to_string(), version);
+    }
     if stream {
         crate::headers::force_identity_accept_encoding(headers);
     }
@@ -81,6 +108,7 @@ pub fn finalize_claude_code_request_identity(
         let beta = headers.get("anthropic-beta").cloned().unwrap_or_default();
         sanitize_claude_code_request_body_for_beta_header(body, &beta, profile);
     }
+    crate::auth::sanitize_claude_request_body_for_anthropic_version(body, headers);
 }
 
 pub fn sanitize_claude_code_request_body(body: &mut Value) {

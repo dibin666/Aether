@@ -20,6 +20,16 @@ pub(super) fn classify_ai_public_route(
             "openai:chat",
             true,
         ))
+    } else if (method == http::Method::GET && normalized_path == "/v1/chat/completions")
+        || (matches!(
+            *method,
+            http::Method::GET | http::Method::POST | http::Method::DELETE
+        ) && normalized_path.starts_with("/v1/chat/completions/"))
+    {
+        Some(
+            classified("ai_public", "openai", "chat", "openai:chat", true)
+                .with_api_operation(ApiOperation::ResourcePassthrough),
+        )
     } else if method == http::Method::POST && normalized_path == "/v1/embeddings" {
         Some(classified(
             "ai_public",
@@ -50,6 +60,25 @@ pub(super) fn classify_ai_public_route(
         // Codex Live has an independent wire contract and permission surface;
         // it must never be authorized as an OpenAI Responses request.
         Some(classified("ai_public", "codex", "live", "codex:live", true))
+    } else if (method == http::Method::POST
+        && normalized_path == "/v1/realtime/calls"
+        && !realtime_query_has_conflicting_codex_intent(query))
+        || (method == http::Method::POST
+            && matches!(
+                normalized_path,
+                "/v1/realtime/client_secrets"
+                    | "/v1/realtime/sessions"
+                    | "/v1/realtime/transcription_sessions"
+            ))
+        || (matches!(
+            *method,
+            http::Method::GET | http::Method::POST | http::Method::DELETE
+        ) && normalized_path.starts_with("/v1/realtime/calls/"))
+    {
+        Some(
+            classified("ai_public", "openai", "realtime", "openai:realtime", true)
+                .with_api_operation(ApiOperation::ResourcePassthrough),
+        )
     } else if method == http::Method::GET
         && normalized_path == "/v1/realtime"
         && is_websocket_upgrade_request(headers)
@@ -93,6 +122,33 @@ pub(super) fn classify_ai_public_route(
             classified("ai_public", "openai", "memories", "openai:responses", true)
                 .with_api_operation(ApiOperation::OpenAiMemoriesSummarize),
         )
+    } else if (method == http::Method::POST && normalized_path == "/v1/responses/input_tokens")
+        || (matches!(
+            *method,
+            http::Method::GET | http::Method::POST | http::Method::DELETE
+        ) && normalized_path.starts_with("/v1/responses/")
+            && normalized_path != "/v1/responses/compact")
+    {
+        Some(
+            classified("ai_public", "openai", "responses", "openai:responses", true)
+                .with_api_operation(ApiOperation::ResourcePassthrough),
+        )
+    } else if matches!(
+        *method,
+        http::Method::GET | http::Method::POST | http::Method::DELETE
+    ) && (normalized_path == "/v1/conversations"
+        || normalized_path.starts_with("/v1/conversations/"))
+    {
+        Some(
+            classified(
+                "ai_public",
+                "openai",
+                "conversations",
+                "openai:responses",
+                true,
+            )
+            .with_api_operation(ApiOperation::ResourcePassthrough),
+        )
     } else if method == http::Method::POST && normalized_path == "/v1/alpha/search" {
         Some(classified(
             "ai_public",
@@ -112,6 +168,22 @@ pub(super) fn classify_ai_public_route(
     } else if method == http::Method::POST
         && matches!(
             normalized_path,
+            "/v1/audio/speech" | "/v1/audio/translations"
+        )
+    {
+        Some(
+            classified(
+                "ai_public",
+                "openai",
+                "transcription",
+                "openai:transcription",
+                true,
+            )
+            .with_api_operation(ApiOperation::ResourcePassthrough),
+        )
+    } else if method == http::Method::POST
+        && matches!(
+            normalized_path,
             "/v1/images/generations" | "/v1/images/edits"
         )
     {
@@ -122,6 +194,11 @@ pub(super) fn classify_ai_public_route(
             "openai:image",
             true,
         ))
+    } else if method == http::Method::POST && normalized_path == "/v1/images/variations" {
+        Some(
+            classified("ai_public", "openai", "image", "openai:image", true)
+                .with_api_operation(ApiOperation::ResourcePassthrough),
+        )
     } else if method == http::Method::POST && normalized_path == "/v1/messages/count_tokens" {
         let request_auth_channel = claude_request_auth_channel(headers);
         Some(
@@ -136,6 +213,77 @@ pub(super) fn classify_ai_public_route(
             .with_client_surface(detect_claude_client_surface(headers))
             .with_api_operation(ApiOperation::ClaudeCountTokens),
         )
+    } else if matches!(
+        *method,
+        http::Method::GET | http::Method::POST | http::Method::DELETE
+    ) && (normalized_path == "/v1/messages/batches"
+        || normalized_path.starts_with("/v1/messages/batches/"))
+    {
+        let request_auth_channel = claude_request_auth_channel(headers);
+        Some(
+            classified_with_request_auth_channel(
+                "ai_public",
+                "claude",
+                "batches",
+                request_auth_channel,
+                "claude:messages",
+                true,
+            )
+            .with_client_surface(detect_claude_client_surface(headers))
+            .with_api_operation(ApiOperation::ResourcePassthrough),
+        )
+    } else if matches!(
+        *method,
+        http::Method::GET | http::Method::POST | http::Method::DELETE
+    ) && (normalized_path == "/v1/skills" || normalized_path.starts_with("/v1/skills/"))
+    {
+        let request_auth_channel = claude_request_auth_channel(headers);
+        Some(
+            classified_with_request_auth_channel(
+                "ai_public",
+                "claude",
+                "skills",
+                request_auth_channel,
+                "claude:messages",
+                true,
+            )
+            .with_client_surface(detect_claude_client_surface(headers))
+            .with_api_operation(ApiOperation::ResourcePassthrough),
+        )
+    } else if matches!(
+        *method,
+        http::Method::GET | http::Method::POST | http::Method::DELETE
+    ) && (normalized_path == "/v1/files" || normalized_path.starts_with("/v1/files/"))
+        || (method == http::Method::POST && normalized_path == "/v1/files:register")
+    {
+        if headers.contains_key("x-goog-api-key") || normalized_path == "/v1/files:register" {
+            Some(classified(
+                "ai_public",
+                "gemini",
+                "files",
+                "gemini:files",
+                true,
+            ))
+        } else if is_anthropic_v1_files_request(headers) {
+            let request_auth_channel = claude_request_auth_channel(headers);
+            Some(
+                classified_with_request_auth_channel(
+                    "ai_public",
+                    "claude",
+                    "files",
+                    request_auth_channel,
+                    "claude:messages",
+                    true,
+                )
+                .with_client_surface(detect_claude_client_surface(headers))
+                .with_api_operation(ApiOperation::ResourcePassthrough),
+            )
+        } else {
+            Some(
+                classified("ai_public", "openai", "files", "openai:responses", true)
+                    .with_api_operation(ApiOperation::ResourcePassthrough),
+            )
+        }
     } else if method == http::Method::POST && normalized_path == "/v1/messages" {
         let request_auth_channel = claude_request_auth_channel(headers);
         Some(
@@ -150,6 +298,18 @@ pub(super) fn classify_ai_public_route(
             .with_client_surface(detect_claude_client_surface(headers))
             .with_api_operation(ApiOperation::ClaudeMessagesCreate),
         )
+    } else if (*method == http::Method::GET
+        && matches!(normalized_path, "/v1/videos" | "/openai/v1/videos"))
+        || (*method == http::Method::POST
+            && matches!(
+                normalized_path,
+                "/v1/videos/characters" | "/openai/v1/videos/characters"
+            ))
+    {
+        Some(
+            classified("ai_public", "openai", "video", "openai:video", true)
+                .with_api_operation(ApiOperation::ResourcePassthrough),
+        )
     } else if normalized_path == "/v1/videos"
         || normalized_path.starts_with("/v1/videos/")
         || normalized_path == "/openai/v1/videos"
@@ -162,8 +322,13 @@ pub(super) fn classify_ai_public_route(
             "openai:video",
             true,
         ))
-    } else if method == http::Method::POST
-        && matches!(normalized_path, "/v1/interactions" | "/v1beta/interactions")
+    } else if (method == http::Method::POST
+        && matches!(normalized_path, "/v1/interactions" | "/v1beta/interactions"))
+        || ((matches!(
+            method,
+            &http::Method::GET | &http::Method::DELETE | &http::Method::POST
+        )) && (normalized_path.starts_with("/v1/interactions/")
+            || normalized_path.starts_with("/v1beta/interactions/")))
     {
         Some(classified_with_request_auth_channel(
             "ai_public",
@@ -199,7 +364,9 @@ pub(super) fn classify_ai_public_route(
             true,
         ))
     } else if method == http::Method::POST && is_gemini_models_route(normalized_path) {
-        if normalized_path.ends_with(":predictLongRunning") {
+        if normalized_path.ends_with(":predictLongRunning")
+            || normalized_path.ends_with(":fetchPredictOperation")
+        {
             Some(classified(
                 "ai_public",
                 "gemini",
@@ -209,6 +376,7 @@ pub(super) fn classify_ai_public_route(
             ))
         } else if normalized_path.ends_with(":embedContent")
             || normalized_path.ends_with(":batchEmbedContents")
+            || normalized_path.ends_with(":asyncBatchEmbedContent")
         {
             Some(classified_with_request_auth_channel(
                 "ai_public",
@@ -237,6 +405,15 @@ pub(super) fn classify_ai_public_route(
                 true,
             ))
         }
+    } else if is_gemini_resource_collection_route(method, normalized_path) {
+        Some(classified_with_request_auth_channel(
+            "ai_public",
+            "gemini",
+            "generate_content",
+            "api_key",
+            "gemini:generate_content",
+            true,
+        ))
     } else if is_gemini_operation_method(method, normalized_path)
         && is_gemini_operation_route(normalized_path)
     {
@@ -278,6 +455,21 @@ fn realtime_query_has_codex_live_intent(query: Option<&str>) -> bool {
     seen
 }
 
+fn realtime_query_has_conflicting_codex_intent(query: Option<&str>) -> bool {
+    let mut saw_quicksilver = false;
+    let mut saw_other = false;
+    for (key, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        if key.eq_ignore_ascii_case("intent") {
+            if value.eq_ignore_ascii_case("quicksilver") {
+                saw_quicksilver = true;
+            } else {
+                saw_other = true;
+            }
+        }
+    }
+    saw_quicksilver && saw_other
+}
+
 /// Codex realtime v2 intentionally omits the v1 `intent=quicksilver` query
 /// marker.  Its default headers still carry the stable Codex originator, so
 /// use that identity plus a model query to select the Codex Live permission
@@ -308,6 +500,20 @@ fn realtime_query_is_codex_v2(query: Option<&str>, headers: &http::HeaderMap) ->
             || value.eq_ignore_ascii_case("codex_work_web")
             || value.eq_ignore_ascii_case("codex_work_mobile")
     })
+}
+
+fn is_anthropic_v1_files_request(headers: &http::HeaderMap) -> bool {
+    crate::headers::header_value_str(headers, "anthropic-version").is_some()
+        || crate::headers::header_value_str(headers, "anthropic-beta").is_some()
+        || crate::headers::header_value_str(headers, "x-api-key").is_some()
+        || crate::headers::header_value_str(headers, http::header::AUTHORIZATION.as_str())
+            .is_some_and(|value| {
+                value
+                    .trim()
+                    .strip_prefix("Bearer ")
+                    .or_else(|| value.trim().strip_prefix("bearer "))
+                    .is_some_and(|token| token.trim().starts_with("sk-ant-"))
+            })
 }
 
 fn claude_request_auth_channel(headers: &http::HeaderMap) -> &'static str {
@@ -343,14 +549,41 @@ fn is_websocket_upgrade_request(headers: &http::HeaderMap) -> bool {
 }
 
 fn is_gemini_operation_method(method: &http::Method, normalized_path: &str) -> bool {
-    method == http::Method::GET
-        || (method == http::Method::POST && normalized_path.ends_with(":cancel"))
+    matches!(method, &http::Method::GET | &http::Method::DELETE)
+        || (method == http::Method::POST
+            && (normalized_path.ends_with(":cancel") || normalized_path.ends_with(":wait")))
 }
 
 fn is_gemini_files_method(method: &http::Method, normalized_path: &str) -> bool {
-    (method == http::Method::POST && normalized_path == "/upload/v1beta/files")
+    (matches!(method, &http::Method::POST | &http::Method::PUT)
+        && matches!(normalized_path, "/upload/v1beta/files" | "/upload/v1/files"))
+        || (method == http::Method::POST
+            && matches!(
+                normalized_path,
+                "/v1beta/files:register" | "/v1/files:register"
+            ))
         || ((method == http::Method::GET || method == http::Method::DELETE)
             && normalized_path.starts_with("/v1beta/files"))
+}
+
+fn is_gemini_resource_collection_route(method: &http::Method, normalized_path: &str) -> bool {
+    matches!(
+        method,
+        &http::Method::GET
+            | &http::Method::POST
+            | &http::Method::PATCH
+            | &http::Method::PUT
+            | &http::Method::DELETE
+    ) && (normalized_path == "/v1beta/batches"
+        || normalized_path.starts_with("/v1beta/batches/")
+        || normalized_path == "/v1beta/cachedContents"
+        || normalized_path.starts_with("/v1beta/cachedContents/")
+        || normalized_path == "/v1beta/fileSearchStores"
+        || normalized_path.starts_with("/v1beta/fileSearchStores/")
+        || normalized_path == "/v1beta/corpora"
+        || normalized_path.starts_with("/v1beta/corpora/")
+        || normalized_path == "/v1beta/tunedModels"
+        || normalized_path.starts_with("/v1beta/tunedModels/"))
 }
 
 fn classify_antigravity_v1internal_route(
@@ -364,7 +597,9 @@ fn classify_antigravity_v1internal_route(
     let action = normalized_path.strip_prefix("/v1internal:")?;
     let (route_kind, execution_runtime_candidate) = match action {
         "loadCodeAssist" => ("load_code_assist", false),
+        "onboardUser" => ("onboard_user", false),
         "fetchAvailableModels" => ("fetch_available_models", false),
+        "retrieveUserQuota" => ("retrieve_user_quota", false),
         "retrieveUserQuotaSummary" => ("retrieve_user_quota_summary", false),
         "fetchUserInfo" => ("fetch_user_info", false),
         "fetchAdminControls" => ("fetch_admin_controls", false),
@@ -372,6 +607,8 @@ fn classify_antigravity_v1internal_route(
         "listExperiments" => ("list_experiments", false),
         "recordCodeAssistMetrics" => ("record_code_assist_metrics", false),
         "writeTrajectoryAcls" => ("write_trajectory_acls", false),
+        "generateContent" => ("generate_content", true),
+        "countTokens" => ("count_tokens", true),
         "streamGenerateContent" => ("stream_generate_content", true),
         _ => return None,
     };
@@ -498,32 +735,48 @@ mod tests {
         assert_eq!(avas_post.route_kind, "live");
         assert_eq!(avas_post.auth_endpoint_signature, "codex:live");
 
-        // The same endpoint is part of the ordinary OpenAI Realtime API, but
-        // Aether's OpenAI Realtime implementation currently supports direct
-        // WebSockets only. A request without Codex's explicit AVAS intent must
-        // neither be captured by the Codex Live planner nor be advertised as a
-        // supported ordinary call-create request.
+        // Ordinary OpenAI Realtime WebRTC calls (without intent=quicksilver)
+        // and GA HTTP endpoints route through openai:realtime resource passthrough,
+        // while conflicting quicksilver+other intent combinations fail closed.
         for query in [None, Some("model=gpt-realtime"), Some("architecture=avas")] {
-            assert!(classify_ai_public_route(
+            let route = classify_ai_public_route(
                 &Method::POST,
                 "/v1/realtime/calls",
                 query,
                 &HeaderMap::new(),
             )
-            .is_none());
+            .expect("ordinary OpenAI Realtime WebRTC call should classify");
+            assert_eq!(route.route_family, "openai");
+            assert_eq!(route.route_kind, "realtime");
+            assert_eq!(route.auth_endpoint_signature, "openai:realtime");
+            assert_eq!(
+                route.api_operation,
+                Some(aether_ai_formats::ApiOperation::ResourcePassthrough)
+            );
         }
-
-        for query in [
-            Some("intent=other&architecture=avas"),
+        assert!(classify_ai_public_route(
+            &Method::POST,
+            "/v1/realtime/calls",
             Some("intent=quicksilver&intent=other&architecture=avas"),
+            &HeaderMap::new(),
+        )
+        .is_none());
+
+        for path in [
+            "/v1/realtime/client_secrets",
+            "/v1/realtime/sessions",
+            "/v1/realtime/transcription_sessions",
+            "/v1/realtime/calls/rtc_123/accept",
+            "/v1/realtime/calls/rtc_123/hangup",
         ] {
-            assert!(classify_ai_public_route(
-                &Method::POST,
-                "/v1/realtime/calls",
-                query,
-                &HeaderMap::new(),
-            )
-            .is_none());
+            let route = classify_ai_public_route(&Method::POST, path, None, &HeaderMap::new())
+                .expect("Realtime GA/SIP HTTP route should classify");
+            assert_eq!(route.route_family, "openai");
+            assert_eq!(route.auth_endpoint_signature, "openai:realtime");
+            assert_eq!(
+                route.api_operation,
+                Some(aether_ai_formats::ApiOperation::ResourcePassthrough)
+            );
         }
 
         let mut headers = HeaderMap::new();

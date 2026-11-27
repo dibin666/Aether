@@ -52,9 +52,9 @@ pub async fn enrich_usage_event_with_billing(
             metadata.remove(CANCELLED_REQUEST_FEE_METADATA_KEY);
         }
     }
-    // Session transports such as Codex Live expose lifecycle telemetry but no
-    // authoritative token/cost object. Do not run request-based pricing with
-    // zero default tokens: that would turn "unknown" into a fabricated charge.
+    // Session transports such as Codex Live or silent Realtime sessions expose lifecycle telemetry
+    // without token counts. When positive audio duration is recorded on a completed session,
+    // allow duration/request billing rules to evaluate without fabricating token counts.
     if usage_is_explicitly_unavailable(event) {
         event.data.input_tokens = None;
         event.data.output_tokens = None;
@@ -67,7 +67,12 @@ pub async fn enrich_usage_event_with_billing(
         event.data.cache_read_cost_usd = None;
         event.data.total_cost_usd = None;
         event.data.actual_total_cost_usd = None;
-        return Ok(());
+        let has_duration = matches!(event.event_type, UsageEventType::Completed)
+            && usage_event_dimension_f64(&event.data, "audio_duration_seconds")
+                .is_some_and(|seconds| seconds > 0.0);
+        if !has_duration {
+            return Ok(());
+        }
     }
     // Some protocols expose authoritative token totals with dimensions that
     // Aether's pricing schema cannot safely express yet (Realtime audio is the

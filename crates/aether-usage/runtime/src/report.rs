@@ -160,20 +160,38 @@ pub fn infer_internal_finalize_signature(payload: &GatewaySyncReportRequest) -> 
     if report_kind.starts_with("openai_cli_") {
         return Some("openai:responses".to_string());
     }
+    if report_kind.starts_with("openai_responses_resource_") {
+        return Some("openai:responses".to_string());
+    }
+    if report_kind.starts_with("openai_chat_resource_") {
+        return Some("openai:chat".to_string());
+    }
+    if report_kind.starts_with("openai_realtime_resource_") {
+        return Some("openai:realtime".to_string());
+    }
+    if report_kind.starts_with("openai_transcription_resource_") {
+        return Some("openai:transcription".to_string());
+    }
     if report_kind.starts_with("openai_video_") {
         return Some("openai:video".to_string());
     }
-    if report_kind.starts_with("claude_chat_") {
+    if report_kind.starts_with("claude_chat_")
+        || report_kind.starts_with("claude_cli_")
+        || report_kind.starts_with("claude_resource_")
+    {
         return Some("claude:messages".to_string());
     }
-    if report_kind.starts_with("claude_cli_") {
-        return Some("claude:messages".to_string());
-    }
-    if report_kind.starts_with("gemini_chat_") {
+    if report_kind.starts_with("gemini_chat_")
+        || report_kind.starts_with("gemini_cli_")
+        || report_kind.starts_with("gemini_resource_")
+    {
         return Some("gemini:generate_content".to_string());
     }
-    if report_kind.starts_with("gemini_cli_") {
-        return Some("gemini:generate_content".to_string());
+    if report_kind.starts_with("gemini_interactions_") {
+        return Some("gemini:interactions".to_string());
+    }
+    if report_kind.starts_with("gemini_embedding_resource_") {
+        return Some("gemini:embedding".to_string());
     }
     if report_kind.starts_with("gemini_decisions_") {
         return Some("gemini:decisions".to_string());
@@ -314,14 +332,27 @@ pub fn report_request_id(report_context: Option<&serde_json::Value>) -> &str {
 }
 
 pub fn is_local_ai_sync_report_kind(report_kind: &str) -> bool {
+    if report_kind.ends_with("_resource_sync_success")
+        || report_kind.ends_with("_resource_sync_error")
+    {
+        return true;
+    }
     matches!(
         report_kind,
         "openai_chat_sync_success"
             | "claude_chat_sync_success"
             | "gemini_chat_sync_success"
+            | "gemini_interactions_sync_success"
+            | "gemini_decisions_sync_success"
+            | "openai_decisions_sync_success"
+            | "systemone_decisions_sync_success"
             | "openai_chat_sync_error"
             | "claude_chat_sync_error"
             | "gemini_chat_sync_error"
+            | "gemini_interactions_sync_error"
+            | "gemini_decisions_sync_error"
+            | "openai_decisions_sync_error"
+            | "systemone_decisions_sync_error"
             | "openai_responses_sync_success"
             | "openai_memories_sync_success"
             | "openai_responses_compact_sync_success"
@@ -360,11 +391,15 @@ pub fn is_local_ai_sync_report_kind(report_kind: &str) -> bool {
 }
 
 pub fn is_local_ai_stream_report_kind(report_kind: &str) -> bool {
+    if report_kind.ends_with("_resource_stream_success") {
+        return true;
+    }
     matches!(
         report_kind,
         "openai_chat_stream_success"
             | "claude_chat_stream_success"
             | "gemini_chat_stream_success"
+            | "gemini_interactions_stream_success"
             | "openai_responses_stream_success"
             | "openai_responses_compact_stream_success"
             | "openai_cli_stream_success"
@@ -865,7 +900,7 @@ fn maybe_push_gemini_file_mapping_entry(
     });
 }
 
-fn extract_sync_report_body_json(payload: &GatewaySyncReportRequest) -> Option<Value> {
+pub fn extract_sync_report_body_json(payload: &GatewaySyncReportRequest) -> Option<Value> {
     if let Some(body_json) = payload.body_json.as_ref() {
         return Some(body_json.clone());
     }

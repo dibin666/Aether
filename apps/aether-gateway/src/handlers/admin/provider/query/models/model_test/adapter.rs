@@ -16,6 +16,11 @@ pub(super) enum ProviderQueryTestAdapter {
     OpenAiImage,
     OpenAiTranscription,
     Antigravity,
+    OpenAiRealtime,
+    CodexLive,
+    OpenAiVideo,
+    GeminiVideo,
+    GeminiFiles,
 }
 pub(super) fn provider_query_unsupported_test_api_format_message(api_format: &str) -> String {
     let api_format = api_format.trim();
@@ -42,6 +47,8 @@ pub(super) fn provider_query_standard_test_client_api_format(
         "openai:responses:compact"
     } else if normalized_api_format == "openai:search" {
         "openai:search"
+    } else if normalized_api_format == "gemini:interactions" {
+        "gemini:interactions"
     } else if crate::ai_serving::is_embedding_api_format(&normalized_api_format) {
         "openai:embedding"
     } else if crate::ai_serving::is_rerank_api_format(&normalized_api_format) {
@@ -73,10 +80,43 @@ pub(super) fn provider_query_standard_test_unsupported_reason(
     }
 
     let reason = match normalized_api_format.as_str() {
+        "claude:messages"
+            if transport
+                .provider
+                .provider_type
+                .trim()
+                .eq_ignore_ascii_case("claude_code") =>
+        {
+            crate::provider_transport::claude_code::local_claude_code_transport_unsupported_reason_with_network(
+                transport,
+                api_format,
+            )
+        }
+        "gemini:generate_content"
+        | "gemini:embedding"
+        | "gemini:interactions"
+        | "gemini:decisions"
+        | "gemini:video"
+        | "claude:messages"
+        | "openai:chat"
+        | "openai:embedding"
+            if crate::provider_transport::is_vertex_transport_context(transport) =>
+        {
+            aether_provider_transport::vertex::local_vertex_gemini_transport_unsupported_reason_with_network(
+                transport,
+            )
+        }
         "openai:chat" => {
             crate::provider_transport::policy::local_openai_chat_transport_unsupported_reason(
                 transport,
             )
+        }
+        "openai:transcription"
+            if crate::provider_transport::body_rules_have_enabled_rules(
+                transport.endpoint.body_rules.as_ref(),
+            ) =>
+        {
+            Some("transport_body_rules_unsupported_for_multipart_upload")
         }
         "openai:responses"
         | "openai:responses:compact"
@@ -84,6 +124,10 @@ pub(super) fn provider_query_standard_test_unsupported_reason(
         | "openai:decisions"
         | "systemone:decisions"
         | "openai:transcription"
+        | "openai:decisions"
+        | "systemone:decisions"
+        | "openai:realtime"
+        | "codex:live"
         | "claude:messages"
         | "openai:embedding"
         | "jina:embedding"
@@ -96,11 +140,19 @@ pub(super) fn provider_query_standard_test_unsupported_reason(
                 api_format,
             )
         }
-        "gemini:generate_content" | "gemini:embedding" | "gemini:interactions" | "gemini:decisions"
-            if crate::provider_transport::is_vertex_transport_context(transport) =>
-        {
-            aether_provider_transport::vertex::local_vertex_gemini_transport_unsupported_reason_with_network(
-                transport,
+        "openai:video" => crate::provider_transport::video_create_transport_unsupported_reason(
+            transport,
+            crate::provider_transport::ProviderVideoCreateFamily::OpenAi,
+            api_format,
+        ),
+        "gemini:video" => crate::provider_transport::video_create_transport_unsupported_reason(
+            transport,
+            crate::provider_transport::ProviderVideoCreateFamily::Gemini,
+            api_format,
+        ),
+        "gemini:files" => {
+            crate::provider_transport::gemini_files_transport_unsupported_reason(
+                transport, api_format,
             )
         }
         "gemini:generate_content" | "gemini:embedding" | "gemini:interactions" | "gemini:decisions" => {
@@ -267,6 +319,21 @@ pub(super) fn provider_query_test_adapter_for_provider_api_format(
     if normalized_api_format == "openai:transcription" {
         return Some(ProviderQueryTestAdapter::OpenAiTranscription);
     }
+    if normalized_api_format == "openai:realtime" {
+        return Some(ProviderQueryTestAdapter::OpenAiRealtime);
+    }
+    if normalized_api_format == "codex:live" {
+        return Some(ProviderQueryTestAdapter::CodexLive);
+    }
+    if normalized_api_format == "openai:video" {
+        return Some(ProviderQueryTestAdapter::OpenAiVideo);
+    }
+    if normalized_api_format == "gemini:video" {
+        return Some(ProviderQueryTestAdapter::GeminiVideo);
+    }
+    if normalized_api_format == "gemini:files" {
+        return Some(ProviderQueryTestAdapter::GeminiFiles);
+    }
     if provider_type.trim().eq_ignore_ascii_case("antigravity")
         && normalized_api_format == "gemini:generate_content"
     {
@@ -316,7 +383,12 @@ pub(super) fn provider_query_model_test_endpoint_priority(
             }
         }
         ProviderQueryTestAdapter::Antigravity => Some(1),
-        ProviderQueryTestAdapter::OpenAiImage => Some(2),
+        ProviderQueryTestAdapter::OpenAiImage
+        | ProviderQueryTestAdapter::OpenAiRealtime
+        | ProviderQueryTestAdapter::CodexLive
+        | ProviderQueryTestAdapter::OpenAiVideo
+        | ProviderQueryTestAdapter::GeminiVideo
+        | ProviderQueryTestAdapter::GeminiFiles => Some(2),
         ProviderQueryTestAdapter::OpenAiTranscription => Some(1),
         ProviderQueryTestAdapter::Standard => {
             if matches!(
@@ -388,7 +460,52 @@ pub(super) fn provider_query_transport_supports_model_test_execution(
         Some(ProviderQueryTestAdapter::Grok) => {
             provider_query_grok_test_unsupported_reason(transport, api_format).is_none()
         }
+        Some(ProviderQueryTestAdapter::OpenAiRealtime | ProviderQueryTestAdapter::CodexLive) => {
+            crate::provider_transport::policy::supports_local_standard_transport_with_network(
+                transport, api_format,
+            )
+        }
+        Some(ProviderQueryTestAdapter::OpenAiVideo) => {
+            crate::provider_transport::video_create_transport_unsupported_reason(
+                transport,
+                crate::provider_transport::ProviderVideoCreateFamily::OpenAi,
+                api_format,
+            )
+            .is_none()
+        }
+        Some(ProviderQueryTestAdapter::GeminiVideo) => {
+            crate::provider_transport::video_create_transport_unsupported_reason(
+                transport,
+                crate::provider_transport::ProviderVideoCreateFamily::Gemini,
+                api_format,
+            )
+            .is_none()
+        }
+        Some(ProviderQueryTestAdapter::GeminiFiles) => {
+            crate::provider_transport::gemini_files_transport_unsupported_reason(
+                transport, api_format,
+            )
+            .is_none()
+        }
         Some(ProviderQueryTestAdapter::Standard) => match crate::ai_serving::normalize_api_format_alias(api_format).as_str() {
+        "claude:messages"
+            if transport
+                .provider
+                .provider_type
+                .trim()
+                .eq_ignore_ascii_case("claude_code") =>
+        {
+            crate::provider_transport::claude_code::supports_local_claude_code_transport_with_network(
+                transport, api_format,
+            )
+        }
+        "openai:chat" | "openai:embedding" | "claude:messages"
+            if crate::provider_transport::is_vertex_transport_context(transport) =>
+        {
+            aether_provider_transport::vertex::supports_local_vertex_gemini_transport_with_network(
+                transport,
+            )
+        }
         "openai:chat" => {
             crate::provider_transport::policy::supports_local_openai_chat_transport(transport)
         }

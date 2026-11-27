@@ -27,6 +27,9 @@ impl UsageMapper {
         }
 
         apply_openai_cache_write_tokens(raw_usage, api_format, &mut usage);
+        apply_openai_extra_token_dimensions(raw_usage, api_format, &mut usage);
+        apply_claude_server_tool_use_dimensions(raw_usage, api_format, &mut usage);
+        apply_gemini_extra_usage_dimensions(raw_usage, api_format, &mut usage);
         derive_missing_input_tokens(raw_usage, api_format, &mut usage);
         copy_explicit_total_tokens(raw_usage, api_format, &mut usage);
         usage.normalize_cache_creation_breakdown()
@@ -49,6 +52,9 @@ impl UsageMapper {
         }
         if is_openai_image_api(api_format) {
             apply_openai_image_response_dimensions(response, &mut usage);
+        }
+        if api_kind(api_format).as_str() == "decisions" {
+            apply_decisions_response_dimensions(response, &mut usage);
         }
         usage
     }
@@ -132,21 +138,177 @@ fn is_openai_transcription_api(api_format: &str) -> bool {
     api_family(api_format).as_str() == "openai" && api_kind(api_format).as_str() == "transcription"
 }
 
+fn apply_detail_dimensions(
+    raw_usage: &serde_json::Value,
+    usage: &mut StandardizedUsage,
+    mappings: &[(&str, &str)],
+) {
+    for (path, dim) in mappings {
+        if let Some(count) = numeric_i64(get_nested_value(raw_usage, path)).filter(|v| *v > 0) {
+            usage
+                .dimensions
+                .insert((*dim).to_string(), serde_json::json!(count));
+        }
+    }
+}
+
+fn apply_openai_extra_token_dimensions(
+    raw_usage: &serde_json::Value,
+    api_format: &str,
+    usage: &mut StandardizedUsage,
+) {
+    if api_family(api_format).as_str() != "openai" {
+        return;
+    }
+    apply_detail_dimensions(
+        raw_usage,
+        usage,
+        &[
+            ("prompt_tokens_details.audio_tokens", "input_audio_tokens"),
+            ("input_tokens_details.audio_tokens", "input_audio_tokens"),
+            ("input_token_details.audio_tokens", "input_audio_tokens"),
+            ("input_token_details.text_tokens", "input_text_tokens"),
+            (
+                "completion_tokens_details.audio_tokens",
+                "output_audio_tokens",
+            ),
+            ("output_tokens_details.audio_tokens", "output_audio_tokens"),
+            (
+                "completion_tokens_details.accepted_prediction_tokens",
+                "accepted_prediction_tokens",
+            ),
+            (
+                "completion_tokens_details.rejected_prediction_tokens",
+                "rejected_prediction_tokens",
+            ),
+        ],
+    );
+}
+
+fn apply_claude_server_tool_use_dimensions(
+    raw_usage: &serde_json::Value,
+    api_format: &str,
+    usage: &mut StandardizedUsage,
+) {
+    if !matches!(api_family(api_format).as_str(), "claude" | "anthropic") {
+        return;
+    }
+    let Some(server_tool_use) = raw_usage
+        .get("server_tool_use")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return;
+    };
+    let mut total = 0i64;
+    for (key, value) in server_tool_use {
+        if let Some(count) = numeric_i64(Some(value)).filter(|v| *v > 0) {
+            usage
+                .dimensions
+                .insert(format!("server_tool_use.{key}"), serde_json::json!(count));
+            total = total.saturating_add(count);
+        }
+    }
+    if total > 0 {
+        usage.dimensions.insert(
+            "server_tool_use_total".to_string(),
+            serde_json::json!(total),
+        );
+    }
+}
+
+fn apply_gemini_extra_usage_dimensions(
+    raw_usage: &serde_json::Value,
+    api_format: &str,
+    usage: &mut StandardizedUsage,
+) {
+    if api_family(api_format).as_str() != "gemini" {
+        return;
+    }
+    if let Some(tool_use_tokens) =
+        numeric_i64(raw_usage.get("total_tool_use_tokens")).filter(|v| *v > 0)
+    {
+        usage.dimensions.insert(
+            "tool_use_tokens".to_string(),
+            serde_json::json!(tool_use_tokens),
+        );
+    }
+}
+
+fn apply_decisions_response_dimensions(
+    response: &serde_json::Value,
+    usage: &mut StandardizedUsage,
+) {
+    if let Some(answers) = response
+        .get("answers")
+        .or_else(|| response.get("decisions"))
+        .or_else(|| response.get("results"))
+        .and_then(serde_json::Value::as_array)
+    {
+        if !answers.is_empty() {
+            usage.dimensions.insert(
+                "decision_answer_count".to_string(),
+                serde_json::json!(answers.len()),
+            );
+        }
+    }
+    if usage.request_count <= 0 && (usage.input_tokens > 0 || response.get("usage").is_some()) {
+        usage.request_count = 1;
+    }
+}
+
 fn apply_openai_transcription_duration_usage(
     response: &serde_json::Value,
     usage: &mut StandardizedUsage,
 ) {
     let raw_usage = resolve_usage_value(response, "openai");
+    if let Some(raw_usage) = raw_usage {
+        apply_detail_dimensions(
+            raw_usage,
+            usage,
+            &[
+                ("input_token_details.audio_tokens", "input_audio_tokens"),
+                ("input_tokens_details.audio_tokens", "input_audio_tokens"),
+                ("input_token_details.text_tokens", "input_text_tokens"),
+                ("input_tokens_details.text_tokens", "input_text_tokens"),
+                ("output_token_details.audio_tokens", "output_audio_tokens"),
+                ("output_tokens_details.audio_tokens", "output_audio_tokens"),
+            ],
+        );
+    }
     let duration_seconds = raw_usage
-        .filter(|raw_usage| {
-            raw_usage.get("type").and_then(serde_json::Value::as_str) == Some("duration")
+        .and_then(|raw_usage| {
+            if raw_usage.get("type").and_then(serde_json::Value::as_str) == Some("duration") {
+                raw_usage
+                    .get("seconds")
+                    .or_else(|| raw_usage.get("audio_seconds"))
+                    .and_then(serde_json::Value::as_f64)
+            } else {
+                raw_usage
+                    .get("seconds")
+                    .or_else(|| raw_usage.get("duration"))
+                    .or_else(|| raw_usage.get("duration_seconds"))
+                    .or_else(|| raw_usage.get("audio_seconds"))
+                    .and_then(serde_json::Value::as_f64)
+            }
         })
-        .and_then(|raw_usage| raw_usage.get("seconds"))
-        .and_then(serde_json::Value::as_f64)
+        .or_else(|| {
+            response
+                .get("duration")
+                .or_else(|| response.get("duration_seconds"))
+                .and_then(serde_json::Value::as_f64)
+        })
         .or_else(|| {
             response
                 .get("transcription_info")
                 .and_then(|value| value.get("duration"))
+                .and_then(serde_json::Value::as_f64)
+        })
+        .or_else(|| {
+            response
+                .get("segments")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|segments| segments.last())
+                .and_then(|segment| segment.get("end"))
                 .and_then(serde_json::Value::as_f64)
         })
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
@@ -285,6 +447,10 @@ fn base_mapping(api_format: &str) -> BTreeMap<String, String> {
                 "cache_read_tokens".to_string(),
             );
             mapping.insert(
+                "thoughtsTokenCount".to_string(),
+                "reasoning_tokens".to_string(),
+            );
+            mapping.insert(
                 "usageMetadata.promptTokenCount".to_string(),
                 "input_tokens".to_string(),
             );
@@ -296,6 +462,26 @@ fn base_mapping(api_format: &str) -> BTreeMap<String, String> {
                 "usageMetadata.cachedContentTokenCount".to_string(),
                 "cache_read_tokens".to_string(),
             );
+            mapping.insert(
+                "usageMetadata.thoughtsTokenCount".to_string(),
+                "reasoning_tokens".to_string(),
+            );
+            // Gemini Interactions API & Decisions API usage fields.
+            mapping.insert("total_input_tokens".to_string(), "input_tokens".to_string());
+            mapping.insert(
+                "total_output_tokens".to_string(),
+                "output_tokens".to_string(),
+            );
+            mapping.insert(
+                "total_cached_tokens".to_string(),
+                "cache_read_tokens".to_string(),
+            );
+            mapping.insert(
+                "total_thought_tokens".to_string(),
+                "reasoning_tokens".to_string(),
+            );
+            mapping.insert("input_tokens".to_string(), "input_tokens".to_string());
+            mapping.insert("output_tokens".to_string(), "output_tokens".to_string());
         }
         "claude" | "anthropic" => {
             mapping.insert("input_tokens".to_string(), "input_tokens".to_string());
@@ -361,7 +547,8 @@ fn copy_explicit_total_tokens(
     usage: &mut StandardizedUsage,
 ) {
     let total_tokens = match api_family(api_format).as_str() {
-        "gemini" => numeric_i64(raw_usage.get("totalTokenCount")),
+        "gemini" => numeric_i64(raw_usage.get("totalTokenCount"))
+            .or_else(|| numeric_i64(raw_usage.get("total_tokens"))),
         _ => numeric_i64(raw_usage.get("total_tokens")),
     };
     if let Some(total_tokens) = total_tokens.filter(|value| *value > 0) {
@@ -448,12 +635,15 @@ fn direct_usage_value<'a>(
     family: &str,
 ) -> Option<&'a serde_json::Value> {
     if family == "gemini" {
-        return response.get("usageMetadata").or_else(|| {
-            response
-                .get("candidates")
-                .and_then(|value| value.get(0))
-                .and_then(|value| value.get("usageMetadata"))
-        });
+        return response
+            .get("usageMetadata")
+            .or_else(|| {
+                response
+                    .get("candidates")
+                    .and_then(|value| value.get(0))
+                    .and_then(|value| value.get("usageMetadata"))
+            })
+            .or_else(|| response.get("usage"));
     }
     response.get("usage")
 }

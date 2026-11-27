@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use serde_json::Value;
 use url::form_urlencoded;
 
 use super::super::url::{build_passthrough_path_url, encode_url_path_segment};
@@ -7,6 +8,42 @@ use super::auth::VertexServiceAccountAuthConfig;
 use super::context::is_valid_vertex_region;
 
 pub const VERTEX_API_KEY_BASE_URL: &str = "https://aiplatform.googleapis.com";
+pub const DEFAULT_VERTEX_API_VERSION: &str = "v1";
+
+pub fn resolve_vertex_api_version(
+    endpoint_config: Option<&Value>,
+    base_url: &str,
+    request_query: Option<&str>,
+) -> &'static str {
+    let config_version = endpoint_config
+        .and_then(Value::as_object)
+        .and_then(|config| {
+            config
+                .get("vertex_api_version")
+                .or_else(|| config.get("api_version"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim);
+    if config_version.is_some_and(|version| version.eq_ignore_ascii_case("v1beta1")) {
+        return "v1beta1";
+    }
+    if base_url.trim().trim_end_matches('/').ends_with("/v1beta1") {
+        return "v1beta1";
+    }
+    if let Some(query) = request_query {
+        for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+            if (key.eq_ignore_ascii_case("api_version")
+                && value.trim().eq_ignore_ascii_case("v1beta1"))
+                || (key.eq_ignore_ascii_case("beta")
+                    && (value.trim().eq_ignore_ascii_case("v1beta1")
+                        || value.trim().eq_ignore_ascii_case("true")))
+            {
+                return "v1beta1";
+            }
+        }
+    }
+    DEFAULT_VERTEX_API_VERSION
+}
 
 pub fn build_vertex_api_key_gemini_content_url(
     model: &str,
@@ -14,12 +51,35 @@ pub fn build_vertex_api_key_gemini_content_url(
     api_key: &str,
     request_query: Option<&str>,
 ) -> Option<String> {
+    build_vertex_api_key_gemini_content_url_with_version(
+        model,
+        stream,
+        api_key,
+        DEFAULT_VERTEX_API_VERSION,
+        request_query,
+    )
+}
+
+pub fn build_vertex_api_key_gemini_content_url_with_version(
+    model: &str,
+    stream: bool,
+    api_key: &str,
+    api_version: &str,
+    request_query: Option<&str>,
+) -> Option<String> {
     let action = if stream {
         "streamGenerateContent"
     } else {
         "generateContent"
     };
-    build_vertex_api_key_google_model_url(model, action, stream, api_key, request_query)
+    build_vertex_api_key_google_model_url_with_version(
+        model,
+        action,
+        stream,
+        api_key,
+        api_version,
+        request_query,
+    )
 }
 
 pub fn build_vertex_api_key_imagen_content_url(
@@ -28,12 +88,7 @@ pub fn build_vertex_api_key_imagen_content_url(
     api_key: &str,
     request_query: Option<&str>,
 ) -> Option<String> {
-    let action = if stream {
-        "streamGenerateContent"
-    } else {
-        "generateContent"
-    };
-    build_vertex_api_key_google_model_url(model, action, stream, api_key, request_query)
+    build_vertex_api_key_gemini_content_url(model, stream, api_key, request_query)
 }
 
 pub fn build_vertex_api_key_gemini_embedding_url(
@@ -41,7 +96,72 @@ pub fn build_vertex_api_key_gemini_embedding_url(
     api_key: &str,
     request_query: Option<&str>,
 ) -> Option<String> {
-    build_vertex_api_key_google_model_url(model, "predict", false, api_key, request_query)
+    build_vertex_api_key_google_model_url_with_version(
+        model,
+        "predict",
+        false,
+        api_key,
+        DEFAULT_VERTEX_API_VERSION,
+        request_query,
+    )
+}
+
+pub fn build_vertex_api_key_anthropic_url(
+    model: &str,
+    stream: bool,
+    api_key: &str,
+    api_version: &str,
+    request_query: Option<&str>,
+) -> Option<String> {
+    let action = if stream {
+        "streamRawPredict"
+    } else {
+        "rawPredict"
+    };
+    build_vertex_api_key_publisher_model_url(
+        "anthropic",
+        model,
+        action,
+        false,
+        api_key,
+        api_version,
+        request_query,
+    )
+}
+
+pub fn build_vertex_api_key_gemini_interactions_url(
+    api_key: &str,
+    api_version: &str,
+    request_query: Option<&str>,
+) -> Option<String> {
+    let trimmed_api_key = api_key.trim();
+    if trimmed_api_key.is_empty() {
+        return None;
+    }
+    let version = if api_version.eq_ignore_ascii_case("v1") {
+        "v1beta1"
+    } else {
+        api_version
+    };
+    let path = format!("/{version}/interactions");
+    let merged_query = build_vertex_api_key_query(trimmed_api_key, request_query, false);
+    build_passthrough_path_url(VERTEX_API_KEY_BASE_URL, &path, merged_query.as_deref(), &[])
+}
+
+pub fn build_vertex_api_key_fetch_predict_operation_url(
+    model: &str,
+    api_key: &str,
+    api_version: &str,
+    request_query: Option<&str>,
+) -> Option<String> {
+    build_vertex_api_key_google_model_url_with_version(
+        model,
+        "fetchPredictOperation",
+        false,
+        api_key,
+        api_version,
+        request_query,
+    )
 }
 
 pub fn build_vertex_service_account_gemini_content_url(
@@ -50,12 +170,35 @@ pub fn build_vertex_service_account_gemini_content_url(
     auth_config: &VertexServiceAccountAuthConfig,
     request_query: Option<&str>,
 ) -> Option<String> {
+    build_vertex_service_account_gemini_content_url_with_version(
+        model,
+        stream,
+        auth_config,
+        DEFAULT_VERTEX_API_VERSION,
+        request_query,
+    )
+}
+
+pub fn build_vertex_service_account_gemini_content_url_with_version(
+    model: &str,
+    stream: bool,
+    auth_config: &VertexServiceAccountAuthConfig,
+    api_version: &str,
+    request_query: Option<&str>,
+) -> Option<String> {
     let action = if stream {
         "streamGenerateContent"
     } else {
         "generateContent"
     };
-    build_vertex_service_account_google_model_url(model, action, stream, auth_config, request_query)
+    build_vertex_service_account_google_model_url_with_version(
+        model,
+        action,
+        stream,
+        auth_config,
+        api_version,
+        request_query,
+    )
 }
 
 pub fn build_vertex_service_account_gemini_embedding_url(
@@ -63,20 +206,162 @@ pub fn build_vertex_service_account_gemini_embedding_url(
     auth_config: &VertexServiceAccountAuthConfig,
     request_query: Option<&str>,
 ) -> Option<String> {
-    build_vertex_service_account_google_model_url(
+    build_vertex_service_account_google_model_url_with_version(
         model,
         "predict",
         false,
         auth_config,
+        DEFAULT_VERTEX_API_VERSION,
         request_query,
     )
 }
 
-fn build_vertex_api_key_google_model_url(
+pub fn build_vertex_service_account_anthropic_url(
+    model: &str,
+    stream: bool,
+    auth_config: &VertexServiceAccountAuthConfig,
+    api_version: &str,
+    request_query: Option<&str>,
+) -> Option<String> {
+    let action = if stream {
+        "streamRawPredict"
+    } else {
+        "rawPredict"
+    };
+    build_vertex_service_account_publisher_model_url(
+        "anthropic",
+        model,
+        action,
+        false,
+        auth_config,
+        api_version,
+        request_query,
+    )
+}
+
+pub fn build_vertex_service_account_openai_compat_url(
+    base_url: &str,
+    path_suffix: &str,
+    auth_config: &VertexServiceAccountAuthConfig,
+    api_version: &str,
+    request_query: Option<&str>,
+) -> Option<String> {
+    let normalized_suffix = if path_suffix.starts_with('/') {
+        path_suffix.to_string()
+    } else {
+        format!("/{path_suffix}")
+    };
+    let trimmed_base = base_url.trim().trim_end_matches('/');
+    if trimmed_base.ends_with("/endpoints/openapi") {
+        let merged_query = build_vertex_service_account_query(request_query, false);
+        return build_passthrough_path_url(
+            trimmed_base,
+            &normalized_suffix,
+            merged_query.as_deref(),
+            &[],
+        );
+    }
+    let project_id = auth_config.project_id.trim();
+    if project_id.is_empty() || matches!(project_id, "." | "..") {
+        return None;
+    }
+    let region = auth_config
+        .region
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| is_valid_vertex_region(value))
+        .unwrap_or("global");
+    let host_base = if region == "global" {
+        VERTEX_API_KEY_BASE_URL.to_string()
+    } else {
+        format!("https://{region}-aiplatform.googleapis.com")
+    };
+    let version = if api_version.eq_ignore_ascii_case("v1") {
+        "v1beta1"
+    } else {
+        api_version
+    };
+    let encoded_project_id = encode_url_path_segment(project_id);
+    let path = format!(
+        "/{version}/projects/{encoded_project_id}/locations/{region}/endpoints/openapi{normalized_suffix}"
+    );
+    let merged_query = build_vertex_service_account_query(request_query, false);
+    build_passthrough_path_url(&host_base, &path, merged_query.as_deref(), &[])
+}
+
+pub fn build_vertex_service_account_gemini_interactions_url(
+    auth_config: &VertexServiceAccountAuthConfig,
+    api_version: &str,
+    request_query: Option<&str>,
+) -> Option<String> {
+    let project_id = auth_config.project_id.trim();
+    if project_id.is_empty() || matches!(project_id, "." | "..") {
+        return None;
+    }
+    let region = auth_config
+        .region
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| is_valid_vertex_region(value))
+        .unwrap_or("global");
+    let host_base = if region == "global" {
+        VERTEX_API_KEY_BASE_URL.to_string()
+    } else {
+        format!("https://{region}-aiplatform.googleapis.com")
+    };
+    let version = if api_version.eq_ignore_ascii_case("v1") {
+        "v1beta1"
+    } else {
+        api_version
+    };
+    let encoded_project_id = encode_url_path_segment(project_id);
+    let path = format!("/{version}/projects/{encoded_project_id}/locations/{region}/interactions");
+    let merged_query = build_vertex_service_account_query(request_query, false);
+    build_passthrough_path_url(&host_base, &path, merged_query.as_deref(), &[])
+}
+
+pub fn build_vertex_service_account_fetch_predict_operation_url(
+    model: &str,
+    auth_config: &VertexServiceAccountAuthConfig,
+    api_version: &str,
+    request_query: Option<&str>,
+) -> Option<String> {
+    build_vertex_service_account_google_model_url_with_version(
+        model,
+        "fetchPredictOperation",
+        false,
+        auth_config,
+        api_version,
+        request_query,
+    )
+}
+
+pub fn build_vertex_api_key_google_model_url_with_version(
     model: &str,
     action: &str,
     stream: bool,
     api_key: &str,
+    api_version: &str,
+    request_query: Option<&str>,
+) -> Option<String> {
+    build_vertex_api_key_publisher_model_url(
+        "google",
+        model,
+        action,
+        stream,
+        api_key,
+        api_version,
+        request_query,
+    )
+}
+
+fn build_vertex_api_key_publisher_model_url(
+    publisher: &str,
+    model: &str,
+    action: &str,
+    stream: bool,
+    api_key: &str,
+    api_version: &str,
     request_query: Option<&str>,
 ) -> Option<String> {
     let trimmed_model = model.trim();
@@ -86,17 +371,43 @@ fn build_vertex_api_key_google_model_url(
         return None;
     }
 
+    let version = if api_version.eq_ignore_ascii_case("v1beta1") {
+        "v1beta1"
+    } else {
+        DEFAULT_VERTEX_API_VERSION
+    };
     let encoded_model = encode_url_path_segment(trimmed_model);
-    let path = format!("/v1/publishers/google/models/{encoded_model}:{trimmed_action}");
+    let path = format!("/{version}/publishers/{publisher}/models/{encoded_model}:{trimmed_action}");
     let merged_query = build_vertex_api_key_query(trimmed_api_key, request_query, stream);
     build_passthrough_path_url(VERTEX_API_KEY_BASE_URL, &path, merged_query.as_deref(), &[])
 }
 
-fn build_vertex_service_account_google_model_url(
+pub fn build_vertex_service_account_google_model_url_with_version(
     model: &str,
     action: &str,
     stream: bool,
     auth_config: &VertexServiceAccountAuthConfig,
+    api_version: &str,
+    request_query: Option<&str>,
+) -> Option<String> {
+    build_vertex_service_account_publisher_model_url(
+        "google",
+        model,
+        action,
+        stream,
+        auth_config,
+        api_version,
+        request_query,
+    )
+}
+
+fn build_vertex_service_account_publisher_model_url(
+    publisher: &str,
+    model: &str,
+    action: &str,
+    stream: bool,
+    auth_config: &VertexServiceAccountAuthConfig,
+    api_version: &str,
     request_query: Option<&str>,
 ) -> Option<String> {
     let trimmed_model = model.trim();
@@ -116,10 +427,15 @@ fn build_vertex_service_account_google_model_url(
     if matches!(project_id, "." | "..") {
         return None;
     }
+    let version = if api_version.eq_ignore_ascii_case("v1beta1") {
+        "v1beta1"
+    } else {
+        DEFAULT_VERTEX_API_VERSION
+    };
     let encoded_project_id = encode_url_path_segment(project_id);
     let encoded_model = encode_url_path_segment(trimmed_model);
     let path = format!(
-        "/v1/projects/{encoded_project_id}/locations/{region}/publishers/google/models/{encoded_model}:{trimmed_action}"
+        "/{version}/projects/{encoded_project_id}/locations/{region}/publishers/{publisher}/models/{encoded_model}:{trimmed_action}"
     );
     let merged_query = build_vertex_service_account_query(request_query, stream);
     build_passthrough_path_url(&base_url, &path, merged_query.as_deref(), &[])

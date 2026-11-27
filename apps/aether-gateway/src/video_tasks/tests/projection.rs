@@ -250,7 +250,10 @@ fn rust_authoritative_service_projects_gemini_status_into_local_read_response() 
         .expect("processing read response should exist");
     assert_eq!(processing.status_code, 200);
     assert_eq!(processing.body_json.get("done"), Some(&json!(false)));
-    assert_eq!(processing.body_json.get("metadata"), Some(&json!({})));
+    assert_eq!(
+        processing.body_json.get("metadata"),
+        Some(&json!({"state": "PROCESSING"}))
+    );
     assert!(!processing.body_json.to_string().contains("metadata-secret"));
     assert!(!processing.body_json.to_string().contains("query-secret"));
 

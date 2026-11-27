@@ -3,7 +3,8 @@ use serde_json::{Map, Value};
 use crate::formats::context::FormatContext;
 use crate::formats::openai::embedding::request::{mapped_embedding_model, namespace_extensions};
 use crate::protocol::canonical::{
-    CanonicalEmbeddingContent, CanonicalEmbeddingInput, CanonicalRequest,
+    namespace_extension_object, CanonicalEmbeddingContent, CanonicalEmbeddingInput,
+    CanonicalRequest,
 };
 
 pub fn from(body: &Value, _ctx: &FormatContext) -> Option<CanonicalRequest> {
@@ -85,6 +86,11 @@ pub fn to(request: &CanonicalRequest, ctx: &FormatContext) -> Option<Value> {
     if !parameters.is_empty() {
         output.insert("parameters".to_string(), Value::Object(parameters));
     }
+    output.extend(namespace_extension_object(
+        &embedding.extensions,
+        "aliyun",
+        &output,
+    ));
 
     Some(Value::Object(output))
 }
@@ -98,7 +104,11 @@ fn contents_to_embedding_input(contents: &[Value]) -> Option<CanonicalEmbeddingI
         .map(embedding_content_from_value)
         .collect::<Option<Vec<_>>>()?;
     if parsed.iter().all(|content| {
-        content.image.is_none() && content.video.is_none() && content.multi_images.is_none()
+        content.image.is_none()
+            && content.video.is_none()
+            && content.audio.is_none()
+            && content.pdf.is_none()
+            && content.multi_images.is_none()
     }) {
         return Some(CanonicalEmbeddingInput::StringArray(
             parsed
@@ -127,6 +137,18 @@ fn embedding_content_from_value(value: &Value) -> Option<CanonicalEmbeddingConte
             .map(ToOwned::to_owned),
         video: object
             .get("video")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned),
+        audio: object
+            .get("audio")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned),
+        pdf: object
+            .get("pdf")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -209,6 +231,22 @@ fn multimodal_content_to_value(content: &CanonicalEmbeddingContent) -> Option<Va
     {
         object.insert("video".to_string(), Value::String(video.to_string()));
     }
+    if let Some(audio) = content
+        .audio
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        object.insert("audio".to_string(), Value::String(audio.to_string()));
+    }
+    if let Some(pdf) = content
+        .pdf
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        object.insert("pdf".to_string(), Value::String(pdf.to_string()));
+    }
     if let Some(multi_images) = content
         .multi_images
         .as_ref()
@@ -285,24 +323,18 @@ mod tests {
         let mut request = canonical_embedding(CanonicalEmbeddingInput::Multimodal(vec![
             CanonicalEmbeddingContent {
                 text: Some("white running shoes".to_string()),
-                image: None,
-                video: None,
-                multi_images: None,
+                ..Default::default()
             },
             CanonicalEmbeddingContent {
-                text: None,
                 image: Some("https://example.com/shoe.png".to_string()),
-                video: None,
-                multi_images: None,
+                ..Default::default()
             },
             CanonicalEmbeddingContent {
-                text: None,
-                image: None,
-                video: None,
                 multi_images: Some(vec![
                     "https://example.com/a.png".to_string(),
                     "https://example.com/b.png".to_string(),
                 ]),
+                ..Default::default()
             },
         ]));
         let embedding = request.embedding.as_mut().expect("embedding request");

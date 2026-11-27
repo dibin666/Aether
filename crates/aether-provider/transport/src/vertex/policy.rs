@@ -46,7 +46,14 @@ fn local_vertex_gemini_transport_unsupported_reason_with_network_impl(
         aether_ai_formats::normalize_api_format_alias(&transport.endpoint.api_format);
     if !matches!(
         endpoint_api_format.as_str(),
-        "gemini:generate_content" | "gemini:embedding"
+        "gemini:generate_content"
+            | "gemini:embedding"
+            | "gemini:interactions"
+            | "gemini:decisions"
+            | "gemini:video"
+            | "claude:messages"
+            | "openai:chat"
+            | "openai:embedding"
     ) {
         return Some("transport_api_format_mismatch");
     }
@@ -326,21 +333,24 @@ mod tests {
     }
 
     #[test]
-    fn rejects_gemini_decisions_until_vertex_offers_the_api() {
-        let mut transport = sample_transport();
-        transport.endpoint.api_format = "gemini:decisions".to_string();
-        transport.endpoint.endpoint_kind = Some("decisions".to_string());
-        transport.key.api_formats = Some(vec!["gemini:decisions".to_string()]);
-
-        // The Decisions API is Gemini Developer API-only today; Vertex support is
-        // announced as coming soon, so the transport must fail closed.
-        assert_eq!(
-            local_vertex_gemini_transport_unsupported_reason_with_network(&transport),
-            Some("transport_api_format_mismatch")
-        );
-        assert!(!supports_local_vertex_gemini_transport_with_network(
-            &transport
-        ));
+    fn supports_gemini_interactions_and_decisions_and_claude_on_vertex() {
+        for (format, kind) in [
+            ("gemini:interactions", "interactions"),
+            ("gemini:decisions", "decisions"),
+            ("gemini:video", "video"),
+            ("claude:messages", "messages"),
+            ("openai:chat", "chat"),
+            ("openai:embedding", "embedding"),
+        ] {
+            let mut transport = sample_transport();
+            transport.endpoint.api_format = format.to_string();
+            transport.endpoint.endpoint_kind = Some(kind.to_string());
+            transport.key.api_formats = Some(vec![format.to_string()]);
+            assert!(
+                supports_local_vertex_gemini_transport_with_network(&transport),
+                "{format} should be supported on Vertex transport"
+            );
+        }
     }
 
     #[test]

@@ -43,7 +43,7 @@ pub struct NormalizedOpenAiImageRequest {
     prompt: Option<String>,
     images: Vec<Value>,
     tool: Map<String, Value>,
-    image_count: Option<u64>,
+    pub(crate) image_count: Option<u64>,
     max_generation_count: u64,
     user: Option<String>,
 }
@@ -742,15 +742,16 @@ pub fn project_openai_image_api_request_body(
 
     let output_format = if let Some(value) = projected.get("output_format") {
         let value = non_empty_image_string(Some(value))?.to_ascii_lowercase();
-        if !matches!(value.as_str(), "png" | "jpeg" | "webp")
-            || !matches!(
-                model_family,
-                OpenAiImageModelFamily::GptImage
-                    | OpenAiImageModelFamily::GptImageMini
-                    | OpenAiImageModelFamily::GptImage2
-                    | OpenAiImageModelFamily::Other
-            )
-        {
+        let allowed = match model_family {
+            OpenAiImageModelFamily::GptImage | OpenAiImageModelFamily::GptImageMini => {
+                matches!(value.as_str(), "png" | "jpeg" | "webp")
+            }
+            OpenAiImageModelFamily::GptImage2 | OpenAiImageModelFamily::Other => {
+                matches!(value.as_str(), "png" | "jpeg" | "webp" | "gif" | "svg")
+            }
+            OpenAiImageModelFamily::DallE2 | OpenAiImageModelFamily::DallE3 => false,
+        };
+        if !allowed {
             return None;
         }
         projected.insert("output_format".to_string(), Value::String(value.clone()));
@@ -1350,6 +1351,8 @@ fn normalize_output_format(value: Option<&str>) -> Option<Option<String>> {
         "png" => Some(Some("png".to_string())),
         "jpeg" | "jpg" => Some(Some("jpeg".to_string())),
         "webp" => Some(Some("webp".to_string())),
+        "gif" => Some(Some("gif".to_string())),
+        "svg" => Some(Some("svg".to_string())),
         _ => None,
     }
 }

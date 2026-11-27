@@ -8,8 +8,166 @@ use super::headers::{
 };
 use super::snapshot::GatewayProviderTransportSnapshot;
 
-const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
+pub const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
+pub const ANTHROPIC_VERSION_2026_10_21: &str = "2026-10-21";
 const PLACEHOLDER_API_KEY: &str = "__placeholder__";
+
+pub fn anthropic_version_uses_2026_10_21(version: &str) -> bool {
+    let trimmed = version.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(idx, byte)| idx == 4 || idx == 7 || byte.is_ascii_digit())
+    {
+        return false;
+    }
+    trimmed >= ANTHROPIC_VERSION_2026_10_21
+}
+
+pub fn claude_model_forbids_sampling_params(model: &str) -> bool {
+    let normalized = model.trim().to_ascii_lowercase().replace(['.', '_'], "-");
+    let segment = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
+    if segment.contains("mythos")
+        || segment.contains("fable")
+        || segment.contains("opus-4-7")
+        || segment.contains("sonnet-4-7")
+        || segment.contains("haiku-4-7")
+    {
+        return true;
+    }
+    for prefix in [
+        "claude-opus-",
+        "claude-sonnet-",
+        "claude-haiku-",
+        "claude-",
+        "opus-",
+        "sonnet-",
+        "haiku-",
+    ] {
+        if let Some(rest) = segment.strip_prefix(prefix) {
+            let major = rest
+                .split('-')
+                .next()
+                .and_then(|part| part.parse::<u32>().ok());
+            if let Some(major) = major {
+                if major >= 5 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn sanitize_claude_request_body_for_anthropic_version(
+    body: &mut serde_json::Value,
+    headers: &BTreeMap<String, String>,
+) -> bool {
+    let version = headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("anthropic-version"))
+        .map(|(_, value)| value.as_str());
+    sanitize_claude_request_body_for_version_str(body, version)
+}
+
+pub fn sanitize_claude_request_body_for_version_str(
+    body: &mut serde_json::Value,
+    anthropic_version: Option<&str>,
+) -> bool {
+    let Some(root) = body.as_object_mut() else {
+        return false;
+    };
+    let is_2026_10_21 = anthropic_version.is_some_and(anthropic_version_uses_2026_10_21);
+    let mut changed = false;
+
+    // Message Batches API: sanitize each requests[].params object.
+    if let Some(requests) = root
+        .get_mut("requests")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for item in requests {
+            if let Some(params) = item.get_mut("params") {
+                if sanitize_claude_request_body_for_version_str(params, anthropic_version) {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let model_forbids_sampling = root
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(claude_model_forbids_sampling_params);
+
+    if is_2026_10_21 || model_forbids_sampling {
+        for field in ["temperature", "top_p", "top_k"] {
+            if root.remove(field).is_some() {
+                changed = true;
+            }
+        }
+    }
+
+    if is_2026_10_21 {
+        if let Some(messages) = root
+            .get_mut("messages")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for message in messages {
+                let Some(message_obj) = message.as_object_mut() else {
+                    continue;
+                };
+                let role = message_obj
+                    .get("role")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                let Some(content) = message_obj
+                    .get_mut("content")
+                    .and_then(serde_json::Value::as_array_mut)
+                else {
+                    continue;
+                };
+                if role == "assistant" {
+                    let before = content.len();
+                    content.retain(|block| {
+                        block
+                            .as_object()
+                            .and_then(|obj| obj.get("type"))
+                            .and_then(serde_json::Value::as_str)
+                            != Some("document")
+                    });
+                    if content.len() != before {
+                        changed = true;
+                        if content.is_empty() {
+                            content.push(serde_json::json!({ "type": "text", "text": "" }));
+                        }
+                    }
+                } else if role == "user" {
+                    for block in content.iter_mut() {
+                        let Some(block_obj) = block.as_object_mut() else {
+                            continue;
+                        };
+                        if block_obj
+                            .get("citations")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|citations| !citations.is_empty())
+                        {
+                            block_obj.remove("citations");
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    changed
+}
 
 fn collect_passthrough_headers(
     headers: &http::HeaderMap,
@@ -145,13 +303,15 @@ pub fn build_complete_passthrough_headers(
     let declared_connection_headers = declared_connection_header_names(headers, extra_headers);
     let mut out = collect_complete_passthrough_headers(headers, extra_headers);
     remove_declared_connection_headers(&mut out, &declared_connection_headers);
-    out.entry("content-type".to_string()).or_insert_with(|| {
-        content_type
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or("application/json")
-            .trim()
-            .to_string()
-    });
+    if content_type != Some("") {
+        out.entry("content-type".to_string()).or_insert_with(|| {
+            content_type
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or("application/json")
+                .trim()
+                .to_string()
+        });
+    }
     remove_declared_connection_headers(&mut out, &declared_connection_headers);
     out.remove("content-length");
     out

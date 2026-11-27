@@ -3,7 +3,8 @@ use serde_json::{json, Map, Value};
 use crate::formats::context::FormatContext;
 use crate::formats::openai::embedding::request::{mapped_embedding_model, namespace_extensions};
 use crate::protocol::canonical::{
-    CanonicalEmbeddingInput, CanonicalEmbeddingRequest, CanonicalRequest,
+    namespace_extension_object, CanonicalEmbeddingContent, CanonicalEmbeddingInput,
+    CanonicalEmbeddingRequest, CanonicalRequest,
 };
 
 pub fn from(body: &Value, _ctx: &FormatContext) -> Option<CanonicalRequest> {
@@ -17,10 +18,14 @@ pub fn from_raw(body_json: &Value) -> Option<CanonicalRequest> {
     }
 
     let item = parse_gemini_embedding_request_object(request)?;
+    let input = match item.text_only() {
+        Some(text) => CanonicalEmbeddingInput::String(text),
+        None => CanonicalEmbeddingInput::Multimodal(vec![item.content]),
+    };
     Some(CanonicalRequest {
         model: item.model,
         embedding: Some(CanonicalEmbeddingRequest {
-            input: CanonicalEmbeddingInput::String(item.text),
+            input,
             encoding_format: None,
             dimensions: item.dimensions,
             task: item.task,
@@ -63,18 +68,46 @@ fn from_batch_requests(
     let model = first.model.clone();
     let dimensions = first.dimensions;
     let task = first.task.clone();
+    let all_text_only = items.iter().all(|item| item.text_only().is_some());
+    let titles: Vec<Option<String>> = items.iter().map(|item| item.title.clone()).collect();
+    let has_any_title = titles.iter().any(Option::is_some);
+    let mut extensions = namespace_extensions("gemini", request, &["requests"]);
+    if has_any_title {
+        let gemini_ext = extensions
+            .entry("gemini".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(obj) = gemini_ext.as_object_mut() {
+            obj.insert(
+                "titles".to_string(),
+                Value::Array(
+                    titles
+                        .into_iter()
+                        .map(|t| t.map(Value::String).unwrap_or(Value::Null))
+                        .collect(),
+                ),
+            );
+        }
+    }
+    let input = if all_text_only {
+        CanonicalEmbeddingInput::StringArray(
+            items
+                .into_iter()
+                .filter_map(|item| item.text_only())
+                .collect(),
+        )
+    } else {
+        CanonicalEmbeddingInput::Multimodal(items.into_iter().map(|item| item.content).collect())
+    };
     Some(CanonicalRequest {
         model,
         embedding: Some(CanonicalEmbeddingRequest {
-            input: CanonicalEmbeddingInput::StringArray(
-                items.into_iter().map(|item| item.text).collect(),
-            ),
+            input,
             encoding_format: None,
             dimensions,
             task,
             user: None,
             parameters: None,
-            extensions: namespace_extensions("gemini", request, &["requests"]),
+            extensions,
         }),
         ..CanonicalRequest::default()
     })
@@ -82,9 +115,53 @@ fn from_batch_requests(
 
 struct ParsedGeminiEmbeddingRequest {
     model: String,
-    text: String,
+    content: CanonicalEmbeddingContent,
+    title: Option<String>,
     dimensions: Option<u64>,
     task: Option<String>,
+}
+
+impl ParsedGeminiEmbeddingRequest {
+    fn text_only(&self) -> Option<String> {
+        if self.content.image.is_some()
+            || self.content.video.is_some()
+            || self.content.audio.is_some()
+            || self.content.pdf.is_some()
+            || self.content.multi_images.is_some()
+        {
+            return None;
+        }
+        self.content
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+    }
+}
+
+fn push_gemini_modality(content: &mut CanonicalEmbeddingContent, mime_type: &str, value: String) {
+    let mime = mime_type.trim().to_ascii_lowercase();
+    if mime.starts_with("image/") {
+        if let Some(existing) = content.image.take() {
+            let mut list = content.multi_images.take().unwrap_or_default();
+            if list.is_empty() {
+                list.push(existing);
+            }
+            list.push(value);
+            content.multi_images = Some(list);
+        } else if let Some(list) = content.multi_images.as_mut() {
+            list.push(value);
+        } else {
+            content.image = Some(value);
+        }
+    } else if mime.starts_with("video/") {
+        content.video = Some(value);
+    } else if mime.starts_with("audio/") {
+        content.audio = Some(value);
+    } else if mime == "application/pdf" || mime.ends_with("/pdf") {
+        content.pdf = Some(value);
+    }
 }
 
 fn parse_gemini_embedding_request_object(
@@ -101,24 +178,73 @@ fn parse_gemini_embedding_request_object(
         .and_then(Value::as_object)
         .and_then(|content| content.get("parts"))
         .and_then(Value::as_array)?;
-    let text = parts
-        .iter()
-        .map(|part| {
-            part.as_object()?
-                .get("text")?
-                .as_str()
+    let mut text_parts = Vec::new();
+    let mut content = CanonicalEmbeddingContent::default();
+    for part in parts {
+        let part_obj = part.as_object()?;
+        if let Some(text) = part_obj
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            text_parts.push(text.to_string());
+        } else if let Some(inline_data) = part_obj
+            .get("inlineData")
+            .or_else(|| part_obj.get("inline_data"))
+            .and_then(Value::as_object)
+        {
+            let mime = inline_data
+                .get("mimeType")
+                .or_else(|| inline_data.get("mime_type"))
+                .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToOwned::to_owned)
-        })
-        .collect::<Option<Vec<_>>>()?
-        .join("\n");
-    if text.trim().is_empty() {
+                .filter(|value| !value.is_empty())?;
+            let data = inline_data
+                .get("data")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())?;
+            let data_url = format!("data:{mime};base64,{data}");
+            push_gemini_modality(&mut content, mime, data_url);
+        } else if let Some(file_data) = part_obj
+            .get("fileData")
+            .or_else(|| part_obj.get("file_data"))
+            .and_then(Value::as_object)
+        {
+            let mime = file_data
+                .get("mimeType")
+                .or_else(|| file_data.get("mime_type"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())?;
+            let file_uri = file_data
+                .get("fileUri")
+                .or_else(|| file_data.get("file_uri"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())?;
+            push_gemini_modality(&mut content, mime, file_uri.to_string());
+        } else {
+            return None;
+        }
+    }
+    if !text_parts.is_empty() {
+        content.text = Some(text_parts.join("\n"));
+    }
+    if content.is_empty() {
         return None;
     }
+    let title = request
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
     Some(ParsedGeminiEmbeddingRequest {
         model,
-        text,
+        content,
+        title,
         dimensions: request
             .get("outputDimensionality")
             .or_else(|| request.get("output_dimensionality"))
@@ -135,45 +261,199 @@ fn parse_gemini_embedding_request_object(
 
 pub fn to(request: &CanonicalRequest, ctx: &FormatContext) -> Option<Value> {
     let embedding = request.embedding.as_ref()?;
-    let items = embedding.input.as_string_items()?;
-    if items.is_empty() || items.iter().any(|value| value.trim().is_empty()) {
-        return None;
-    }
     let model = mapped_embedding_model(request, ctx.mapped_model_or(request.model.as_str()));
-    if items.len() == 1 {
-        return Some(Value::Object(gemini_embedding_request_object(
-            &model, items[0], embedding,
-        )));
+    let gemini_ext = embedding
+        .extensions
+        .get("gemini")
+        .and_then(Value::as_object);
+    let titles = gemini_ext
+        .and_then(|ext| ext.get("titles"))
+        .and_then(Value::as_array);
+    let contents: Vec<CanonicalEmbeddingContent> = match &embedding.input {
+        CanonicalEmbeddingInput::String(text) => {
+            if text.trim().is_empty() {
+                return None;
+            }
+            vec![CanonicalEmbeddingContent {
+                text: Some(text.clone()),
+                ..Default::default()
+            }]
+        }
+        CanonicalEmbeddingInput::StringArray(items) => {
+            if items.is_empty() || items.iter().any(|value| value.trim().is_empty()) {
+                return None;
+            }
+            items
+                .iter()
+                .map(|text| CanonicalEmbeddingContent {
+                    text: Some(text.clone()),
+                    ..Default::default()
+                })
+                .collect()
+        }
+        CanonicalEmbeddingInput::Multimodal(items) => {
+            if items.is_empty() || items.iter().any(CanonicalEmbeddingContent::is_empty) {
+                return None;
+            }
+            items.clone()
+        }
+        CanonicalEmbeddingInput::TokenArray(_) | CanonicalEmbeddingInput::TokenArrayArray(_) => {
+            return None;
+        }
+    };
+
+    if contents.len() == 1 {
+        let item_title = titles
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let mut obj = gemini_embedding_request_object(&model, &contents[0], embedding, item_title)?;
+        for (key, value) in namespace_extension_object(&embedding.extensions, "gemini", &obj) {
+            if key != "titles" {
+                obj.insert(key, value);
+            }
+        }
+        return Some(Value::Object(obj));
     }
     let model_resource = gemini_embedding_model_resource_name(&model);
-    let requests = items
-        .into_iter()
-        .map(|text| {
-            Value::Object(gemini_embedding_request_object(
-                &model_resource,
-                text,
-                embedding,
-            ))
+    let requests = contents
+        .iter()
+        .enumerate()
+        .map(|(index, content)| {
+            let item_title = titles
+                .and_then(|arr| arr.get(index))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let mut obj =
+                gemini_embedding_request_object(&model_resource, content, embedding, item_title)?;
+            for (key, value) in namespace_extension_object(&embedding.extensions, "gemini", &obj) {
+                if key != "titles" {
+                    obj.insert(key, value);
+                }
+            }
+            Some(Value::Object(obj))
         })
-        .collect::<Vec<_>>();
+        .collect::<Option<Vec<_>>>()?;
     Some(json!({ "requests": requests }))
+}
+
+fn gemini_media_part(value: &str, default_mime: &str) -> Value {
+    let trimmed = value.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        if let Some((meta, data)) = rest.split_once(',') {
+            let mime = meta
+                .split(';')
+                .next()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .unwrap_or(default_mime);
+            return json!({
+                "inlineData": {
+                    "mimeType": mime,
+                    "data": data.trim()
+                }
+            });
+        }
+    }
+    json!({
+        "fileData": {
+            "mimeType": infer_mime_type_from_uri(trimmed, default_mime),
+            "fileUri": trimmed
+        }
+    })
+}
+
+fn infer_mime_type_from_uri<'a>(uri: &str, default_mime: &'a str) -> &'a str {
+    let lower = uri.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower.ends_with(".mov") {
+        "video/quicktime"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else {
+        default_mime
+    }
 }
 
 fn gemini_embedding_request_object(
     model: &str,
-    text: &str,
+    content: &CanonicalEmbeddingContent,
     embedding: &CanonicalEmbeddingRequest,
-) -> Map<String, Value> {
+    item_title: Option<&str>,
+) -> Option<Map<String, Value>> {
+    let mut parts = Vec::new();
+    if let Some(text) = content
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        parts.push(json!({ "text": text }));
+    }
+    if let Some(image) = content
+        .image
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        parts.push(gemini_media_part(image, "image/png"));
+    }
+    if let Some(multi_images) = content.multi_images.as_ref() {
+        for image in multi_images {
+            if !image.trim().is_empty() {
+                parts.push(gemini_media_part(image, "image/png"));
+            }
+        }
+    }
+    if let Some(video) = content
+        .video
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        parts.push(gemini_media_part(video, "video/mp4"));
+    }
+    if let Some(audio) = content
+        .audio
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        parts.push(gemini_media_part(audio, "audio/mpeg"));
+    }
+    if let Some(pdf) = content
+        .pdf
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        parts.push(gemini_media_part(pdf, "application/pdf"));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+
     let mut object = Map::new();
     object.insert("model".to_string(), Value::String(model.to_string()));
-    object.insert(
-        "content".to_string(),
-        json!({
-            "parts": [{"text": text}]
-        }),
-    );
+    object.insert("content".to_string(), json!({ "parts": parts }));
+    if let Some(title) = item_title {
+        object.insert("title".to_string(), Value::String(title.to_string()));
+    }
     insert_gemini_embedding_options(&mut object, embedding);
-    object
+    Some(object)
 }
 
 fn gemini_embedding_model_resource_name(model: &str) -> String {

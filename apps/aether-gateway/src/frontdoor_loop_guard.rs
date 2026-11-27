@@ -45,20 +45,54 @@ pub(crate) fn frontdoor_self_loop_public_ai_path(path: &str) -> bool {
             | "/v1/rerank"
             | "/v1/responses"
             | "/v1/responses/compact"
+            | "/v1/responses/input_tokens"
+            | "/v1/conversations"
             | "/v1/memories/trace_summarize"
             | "/v1/realtime"
             | "/v1/realtime/calls"
+            | "/v1/realtime/client_secrets"
+            | "/v1/realtime/sessions"
+            | "/v1/realtime/transcription_sessions"
             | "/v1/live"
             | "/v1/alpha/search"
+            | "/v1/images/generations"
+            | "/v1/images/edits"
+            | "/v1/images/variations"
             | "/v1/audio/transcriptions"
+            | "/v1/audio/speech"
+            | "/v1/audio/translations"
+            | "/v1beta/interactions"
+            | "/v1/interactions"
+            | "/v1beta/decisions"
+            | "/v1beta/batches"
+            | "/v1beta/cachedContents"
+            | "/v1beta/fileSearchStores"
+            | "/v1beta/corpora"
+            | "/v1beta/tunedModels"
             | "/v1beta/files"
+            | "/v1beta/files:register"
+            | "/v1/files:register"
             | "/upload/v1beta/files"
+            | "/upload/v1/files"
             | "/v1beta/operations"
+            | "/v1/operations"
             | "/v1/videos"
     ) || path.starts_with("/v1/live/")
+        || path.starts_with("/v1/realtime/calls/")
+        || path.starts_with("/v1/chat/completions/")
+        || path.starts_with("/v1/responses/")
+        || path.starts_with("/v1/conversations/")
         || path.starts_with("/v1/videos/")
+        || path.starts_with("/v1/interactions/")
+        || path.starts_with("/v1beta/interactions/")
+        || path.starts_with("/v1beta/batches/")
+        || path.starts_with("/v1beta/cachedContents/")
+        || path.starts_with("/v1beta/fileSearchStores/")
+        || path.starts_with("/v1beta/corpora/")
+        || path.starts_with("/v1beta/tunedModels/")
         || path.starts_with("/v1beta/files/")
         || path.starts_with("/v1beta/operations/")
+        || path.starts_with("/v1/operations/")
         || path.starts_with("/v1internal:")
         || is_gemini_generation_path(path)
 }

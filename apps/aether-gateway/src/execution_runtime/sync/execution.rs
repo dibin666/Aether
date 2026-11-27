@@ -2980,6 +2980,17 @@ async fn execute_execution_runtime_sync_impl(
     let mut client_headers = headers.clone();
     apply_endpoint_response_header_rules(state, &plan, &mut client_headers, body_json.as_ref())
         .await?;
+    if plan_kind == crate::ai_serving::GEMINI_FILES_UPLOAD_PLAN_KIND
+        && (200..300).contains(&status_code)
+    {
+        pin_and_rewrite_gemini_resumable_upload_header(
+            state,
+            &plan,
+            report_context.as_ref(),
+            &mut client_headers,
+        )
+        .await;
+    }
     let explicit_finalize = should_finalize_sync_response(report_kind.as_deref());
     let mapped_error_finalize_kind =
         resolve_core_sync_error_finalize_report_kind(plan_kind, &result, body_json.as_ref());
@@ -3556,6 +3567,106 @@ async fn execute_sync_via_remote_execution_runtime(
             request_order_id: remote_request_order_id,
         });
     Ok(RemoteSyncFallbackOutcome::Executed(result))
+}
+
+async fn pin_and_rewrite_gemini_resumable_upload_header(
+    state: &AppState,
+    plan: &ExecutionPlan,
+    report_context: Option<&Value>,
+    client_headers: &mut BTreeMap<String, String>,
+) {
+    let Some(header_key) = client_headers
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case("x-goog-upload-url"))
+        .cloned()
+    else {
+        return;
+    };
+    let Some(upstream_upload_url) = client_headers.get(&header_key).cloned() else {
+        return;
+    };
+    let Ok(parsed_upstream) = url::Url::parse(upstream_upload_url.trim()) else {
+        return;
+    };
+    let (upload_id, query_string) = {
+        let mut upload_id: Option<String> = None;
+        let mut filtered_query = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in parsed_upstream.query_pairs() {
+            if k.eq_ignore_ascii_case("key")
+                || k.eq_ignore_ascii_case("api_key")
+                || k.eq_ignore_ascii_case("x-goog-api-key")
+            {
+                continue;
+            }
+            if k.eq_ignore_ascii_case("upload_id") && !v.trim().is_empty() {
+                upload_id = Some(v.trim().to_string());
+            }
+            filtered_query.append_pair(&k, &v);
+        }
+        (upload_id, filtered_query.finish())
+    };
+    let Some(upload_id) = upload_id else {
+        return;
+    };
+    let user_id = report_context
+        .and_then(|ctx| ctx.get("user_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let cache_key = format!("gemini_file_upload_key:{user_id}:{upload_id}");
+    let _ = state
+        .cache_set_string_with_ttl(
+            &cache_key,
+            plan.key_id.as_str(),
+            aether_usage_runtime::GEMINI_FILE_MAPPING_TTL_SECONDS,
+        )
+        .await;
+
+    let upload_path = report_context
+        .and_then(|ctx| ctx.get("request_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| path.starts_with('/'))
+        .unwrap_or("/upload/v1beta/files");
+    let original_headers = report_context
+        .and_then(|ctx| ctx.get("original_headers"))
+        .and_then(Value::as_object);
+    let host = original_headers
+        .and_then(|headers| {
+            headers
+                .get("x-forwarded-host")
+                .or_else(|| headers.get("host"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let gateway_url = if let Some(host) = host {
+        let proto = original_headers
+            .and_then(|headers| headers.get("x-forwarded-proto"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                if host.starts_with("127.0.0.1")
+                    || host.starts_with("localhost")
+                    || host.starts_with("[::1]")
+                {
+                    "http"
+                } else {
+                    "https"
+                }
+            });
+        if query_string.is_empty() {
+            format!("{proto}://{host}{upload_path}")
+        } else {
+            format!("{proto}://{host}{upload_path}?{query_string}")
+        }
+    } else if query_string.is_empty() {
+        upload_path.to_string()
+    } else {
+        format!("{upload_path}?{query_string}")
+    };
+    client_headers.insert(header_key, gateway_url);
 }
 
 #[cfg(test)]

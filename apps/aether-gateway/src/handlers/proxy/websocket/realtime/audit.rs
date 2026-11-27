@@ -76,9 +76,7 @@ impl RealtimeSessionAudit {
 
     fn build_terminal_event(self, terminal: RealtimeSessionTerminal) -> UsageEvent {
         let usage_available = terminal.usage.responses > 0;
-        let pricing_available = usage_available
-            && terminal.usage.input_audio_tokens == 0
-            && terminal.usage.output_audio_tokens == 0;
+        let pricing_available = usage_available;
         let mut data = build_usage_event_data_seed(&self.plan, self.report_context.as_ref());
         data.request_type = Some("realtime".to_string());
         data.is_stream = Some(true);
@@ -184,6 +182,18 @@ fn attach_terminal_metadata(
             "output_audio_tokens": terminal.usage.output_audio_tokens,
         }),
     );
+    if terminal.elapsed_ms > 0 {
+        let mut dimensions = object
+            .get("dimensions")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        dimensions.insert(
+            "audio_duration_seconds".to_string(),
+            json!((terminal.elapsed_ms as f64) / 1000.0),
+        );
+        object.insert("dimensions".to_string(), Value::Object(dimensions));
+    }
     Some(Value::Object(object))
 }
 
@@ -308,7 +318,7 @@ mod tests {
         assert_eq!(event.data.cache_read_input_tokens, Some(30));
         let metadata = event.data.request_metadata.expect("metadata");
         assert_eq!(metadata[USAGE_AVAILABLE_METADATA_KEY], true);
-        assert_eq!(metadata[USAGE_PRICING_AVAILABLE_METADATA_KEY], false);
+        assert_eq!(metadata[USAGE_PRICING_AVAILABLE_METADATA_KEY], true);
         assert_eq!(metadata[WEBSOCKET_MODE_METADATA_KEY], true);
         assert_eq!(
             metadata[WEBSOCKET_TRANSPORT_METADATA_KEY],
@@ -320,7 +330,7 @@ mod tests {
         );
         assert_eq!(
             metadata[REALTIME_SESSION_METADATA_KEY]["pricing_state"],
-            "unsupported_audio_breakdown"
+            "compatible_text_usage"
         );
         assert_eq!(
             metadata[REALTIME_SESSION_METADATA_KEY]["input_audio_tokens"],
@@ -407,7 +417,7 @@ mod tests {
         );
         let metadata = event.data.request_metadata.expect("metadata");
         assert_eq!(metadata[USAGE_AVAILABLE_METADATA_KEY], true);
-        assert_eq!(metadata[USAGE_PRICING_AVAILABLE_METADATA_KEY], false);
+        assert_eq!(metadata[USAGE_PRICING_AVAILABLE_METADATA_KEY], true);
         assert_eq!(metadata[REALTIME_SESSION_METADATA_KEY]["state"], "failed");
     }
 

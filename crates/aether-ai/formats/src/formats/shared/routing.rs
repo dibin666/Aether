@@ -5,23 +5,30 @@ use url::form_urlencoded;
 use crate::contracts::{
     ClientSurface, CLAUDE_CHAT_STREAM_PLAN_KIND, CLAUDE_CHAT_SYNC_PLAN_KIND,
     CLAUDE_CLI_STREAM_PLAN_KIND, CLAUDE_CLI_SYNC_PLAN_KIND, CLAUDE_COUNT_TOKENS_SYNC_PLAN_KIND,
-    CODEX_LIVE_STREAM_PLAN_KIND, GEMINI_CHAT_STREAM_PLAN_KIND, GEMINI_CHAT_SYNC_PLAN_KIND,
-    GEMINI_CLI_STREAM_PLAN_KIND, GEMINI_CLI_SYNC_PLAN_KIND, GEMINI_DECISIONS_SYNC_PLAN_KIND,
-    GEMINI_EMBEDDING_SYNC_PLAN_KIND, GEMINI_FILES_DELETE_PLAN_KIND,
-    GEMINI_FILES_DOWNLOAD_PLAN_KIND, GEMINI_FILES_GET_PLAN_KIND, GEMINI_FILES_LIST_PLAN_KIND,
-    GEMINI_FILES_UPLOAD_PLAN_KIND, GEMINI_INTERACTIONS_STREAM_PLAN_KIND,
-    GEMINI_INTERACTIONS_SYNC_PLAN_KIND, GEMINI_VIDEO_CANCEL_SYNC_PLAN_KIND,
-    GEMINI_VIDEO_CREATE_SYNC_PLAN_KIND, OPENAI_CHAT_STREAM_PLAN_KIND, OPENAI_CHAT_SYNC_PLAN_KIND,
+    CLAUDE_RESOURCE_STREAM_PLAN_KIND, CLAUDE_RESOURCE_SYNC_PLAN_KIND, CODEX_LIVE_STREAM_PLAN_KIND,
+    GEMINI_CHAT_STREAM_PLAN_KIND, GEMINI_CHAT_SYNC_PLAN_KIND, GEMINI_CLI_STREAM_PLAN_KIND,
+    GEMINI_CLI_SYNC_PLAN_KIND, GEMINI_DECISIONS_SYNC_PLAN_KIND,
+    GEMINI_EMBEDDING_RESOURCE_SYNC_PLAN_KIND, GEMINI_EMBEDDING_SYNC_PLAN_KIND,
+    GEMINI_FILES_DELETE_PLAN_KIND, GEMINI_FILES_DOWNLOAD_PLAN_KIND, GEMINI_FILES_GET_PLAN_KIND,
+    GEMINI_FILES_LIST_PLAN_KIND, GEMINI_FILES_UPLOAD_PLAN_KIND,
+    GEMINI_INTERACTIONS_RESOURCE_STREAM_PLAN_KIND, GEMINI_INTERACTIONS_RESOURCE_SYNC_PLAN_KIND,
+    GEMINI_INTERACTIONS_STREAM_PLAN_KIND, GEMINI_INTERACTIONS_SYNC_PLAN_KIND,
+    GEMINI_RESOURCE_SYNC_PLAN_KIND, GEMINI_VIDEO_CANCEL_SYNC_PLAN_KIND,
+    GEMINI_VIDEO_CREATE_SYNC_PLAN_KIND, GEMINI_VIDEO_RESOURCE_SYNC_PLAN_KIND,
+    OPENAI_CHAT_RESOURCE_SYNC_PLAN_KIND, OPENAI_CHAT_STREAM_PLAN_KIND, OPENAI_CHAT_SYNC_PLAN_KIND,
     OPENAI_DECISIONS_SYNC_PLAN_KIND, OPENAI_EMBEDDING_SYNC_PLAN_KIND,
-    OPENAI_IMAGE_STREAM_PLAN_KIND, OPENAI_IMAGE_SYNC_PLAN_KIND, OPENAI_MEMORIES_SYNC_PLAN_KIND,
-    OPENAI_REALTIME_STREAM_PLAN_KIND, OPENAI_RERANK_SYNC_PLAN_KIND,
-    OPENAI_RESPONSES_COMPACT_STREAM_PLAN_KIND, OPENAI_RESPONSES_COMPACT_SYNC_PLAN_KIND,
-    OPENAI_RESPONSES_STREAM_PLAN_KIND, OPENAI_RESPONSES_SYNC_PLAN_KIND,
-    OPENAI_SEARCH_SYNC_PLAN_KIND, OPENAI_TRANSCRIPTION_STREAM_PLAN_KIND,
+    OPENAI_IMAGE_RESOURCE_SYNC_PLAN_KIND, OPENAI_IMAGE_STREAM_PLAN_KIND,
+    OPENAI_IMAGE_SYNC_PLAN_KIND, OPENAI_MEMORIES_SYNC_PLAN_KIND,
+    OPENAI_REALTIME_RESOURCE_SYNC_PLAN_KIND, OPENAI_REALTIME_STREAM_PLAN_KIND,
+    OPENAI_RERANK_SYNC_PLAN_KIND, OPENAI_RESPONSES_COMPACT_STREAM_PLAN_KIND,
+    OPENAI_RESPONSES_COMPACT_SYNC_PLAN_KIND, OPENAI_RESPONSES_RESOURCE_STREAM_PLAN_KIND,
+    OPENAI_RESPONSES_RESOURCE_SYNC_PLAN_KIND, OPENAI_RESPONSES_STREAM_PLAN_KIND,
+    OPENAI_RESPONSES_SYNC_PLAN_KIND, OPENAI_SEARCH_SYNC_PLAN_KIND,
+    OPENAI_TRANSCRIPTION_RESOURCE_SYNC_PLAN_KIND, OPENAI_TRANSCRIPTION_STREAM_PLAN_KIND,
     OPENAI_TRANSCRIPTION_SYNC_PLAN_KIND, OPENAI_VIDEO_CANCEL_SYNC_PLAN_KIND,
     OPENAI_VIDEO_CONTENT_PLAN_KIND, OPENAI_VIDEO_CREATE_SYNC_PLAN_KIND,
     OPENAI_VIDEO_DELETE_SYNC_PLAN_KIND, OPENAI_VIDEO_REMIX_SYNC_PLAN_KIND,
-    SYSTEMONE_DECISIONS_SYNC_PLAN_KIND,
+    OPENAI_VIDEO_RESOURCE_SYNC_PLAN_KIND, SYSTEMONE_DECISIONS_SYNC_PLAN_KIND,
 };
 use crate::formats::openai::image::request::is_openai_image_stream_request;
 use crate::formats::openai::transcription::parse_openai_transcription_request;
@@ -68,6 +75,15 @@ pub fn resolve_execution_runtime_stream_plan_kind_with_client_surface(
         && path.ends_with(":download")
     {
         return Some(GEMINI_FILES_DOWNLOAD_PLAN_KIND);
+    }
+
+    if route_family == Some("gemini") && route_kind == Some("interactions") {
+        if *method == Method::POST && matches!(path, "/v1/interactions" | "/v1beta/interactions") {
+            return Some(GEMINI_INTERACTIONS_STREAM_PLAN_KIND);
+        }
+        if path.starts_with("/v1/interactions/") || path.starts_with("/v1beta/interactions/") {
+            return Some(GEMINI_INTERACTIONS_RESOURCE_STREAM_PLAN_KIND);
+        }
     }
 
     if route_family == Some("openai")
@@ -165,6 +181,21 @@ pub fn resolve_execution_runtime_stream_plan_kind_with_client_surface(
         && path.ends_with("/content")
     {
         return Some(OPENAI_VIDEO_CONTENT_PLAN_KIND);
+    }
+
+    if route_family == Some("claude") && matches!(route_kind, Some("batches" | "files" | "skills"))
+    {
+        return Some(CLAUDE_RESOURCE_STREAM_PLAN_KIND);
+    }
+
+    if route_family == Some("openai")
+        && (route_kind == Some("conversations")
+            || (is_openai_responses_route_kind(route_kind)
+                && path != "/v1/responses"
+                && path != "/v1/responses/compact"
+                && path != "/v1/responses/input_tokens"))
+    {
+        return Some(OPENAI_RESPONSES_RESOURCE_STREAM_PLAN_KIND);
     }
 
     None
@@ -268,19 +299,30 @@ pub fn resolve_execution_runtime_sync_plan_kind_with_client_surface(
     }
 
     if route_family == Some("gemini")
-        && route_kind == Some("embedding")
+        && route_kind == Some("video")
         && *method == Method::POST
-        && (path.ends_with(":embedContent") || path.ends_with(":batchEmbedContents"))
+        && path.ends_with(":fetchPredictOperation")
     {
-        return Some(GEMINI_EMBEDDING_SYNC_PLAN_KIND);
+        return Some(GEMINI_VIDEO_RESOURCE_SYNC_PLAN_KIND);
     }
 
-    if route_family == Some("gemini")
-        && route_kind == Some("interactions")
-        && *method == Method::POST
-        && matches!(path, "/v1/interactions" | "/v1beta/interactions")
+    if route_family == Some("gemini") && route_kind == Some("embedding") && *method == Method::POST
     {
-        return Some(GEMINI_INTERACTIONS_SYNC_PLAN_KIND);
+        if path.ends_with(":embedContent") || path.ends_with(":batchEmbedContents") {
+            return Some(GEMINI_EMBEDDING_SYNC_PLAN_KIND);
+        }
+        if path.ends_with(":asyncBatchEmbedContent") {
+            return Some(GEMINI_EMBEDDING_RESOURCE_SYNC_PLAN_KIND);
+        }
+    }
+
+    if route_family == Some("gemini") && route_kind == Some("interactions") {
+        if *method == Method::POST && matches!(path, "/v1/interactions" | "/v1beta/interactions") {
+            return Some(GEMINI_INTERACTIONS_SYNC_PLAN_KIND);
+        }
+        if path.starts_with("/v1/interactions/") || path.starts_with("/v1beta/interactions/") {
+            return Some(GEMINI_INTERACTIONS_RESOURCE_SYNC_PLAN_KIND);
+        }
     }
 
     if route_family == Some("gemini")
@@ -377,6 +419,54 @@ pub fn resolve_execution_runtime_sync_plan_kind_with_client_surface(
         return Some(CLAUDE_COUNT_TOKENS_SYNC_PLAN_KIND);
     }
 
+    if route_family == Some("claude") && matches!(route_kind, Some("batches" | "files" | "skills"))
+    {
+        return Some(CLAUDE_RESOURCE_SYNC_PLAN_KIND);
+    }
+
+    if route_family == Some("openai") && route_kind == Some("realtime") && path != "/v1/realtime" {
+        return Some(OPENAI_REALTIME_RESOURCE_SYNC_PLAN_KIND);
+    }
+
+    if route_family == Some("openai")
+        && route_kind == Some("transcription")
+        && (*method != Method::POST || path != "/v1/audio/transcriptions")
+    {
+        return Some(OPENAI_TRANSCRIPTION_RESOURCE_SYNC_PLAN_KIND);
+    }
+
+    if route_family == Some("openai")
+        && route_kind == Some("image")
+        && (*method != Method::POST
+            || !matches!(path, "/v1/images/generations" | "/v1/images/edits"))
+    {
+        return Some(OPENAI_IMAGE_RESOURCE_SYNC_PLAN_KIND);
+    }
+
+    if route_family == Some("openai")
+        && route_kind == Some("video")
+        && ((*method == Method::GET && path == "/v1/videos")
+            || (*method == Method::POST && path == "/v1/videos/characters"))
+    {
+        return Some(OPENAI_VIDEO_RESOURCE_SYNC_PLAN_KIND);
+    }
+
+    if route_family == Some("openai")
+        && route_kind == Some("chat")
+        && (*method != Method::POST || path != "/v1/chat/completions")
+    {
+        return Some(OPENAI_CHAT_RESOURCE_SYNC_PLAN_KIND);
+    }
+
+    if route_family == Some("openai")
+        && (route_kind == Some("conversations")
+            || (is_openai_responses_route_kind(route_kind)
+                && (*method != Method::POST
+                    || (path != "/v1/responses" && path != "/v1/responses/compact"))))
+    {
+        return Some(OPENAI_RESPONSES_RESOURCE_SYNC_PLAN_KIND);
+    }
+
     if route_family == Some("claude")
         && is_claude_messages_route_kind(route_kind)
         && *method == Method::POST
@@ -389,33 +479,62 @@ pub fn resolve_execution_runtime_sync_plan_kind_with_client_surface(
         ));
     }
 
-    if route_family == Some("gemini")
-        && is_gemini_generate_content_route_kind(route_kind)
-        && *method == Method::POST
-        && path.ends_with(":generateContent")
-    {
-        return Some(resolve_gemini_generate_content_plan_kind(
-            request_auth_channel,
-            GEMINI_CHAT_SYNC_PLAN_KIND,
-            GEMINI_CLI_SYNC_PLAN_KIND,
-        ));
+    if route_family == Some("antigravity") && *method == Method::POST {
+        if path == "/v1internal:generateContent" {
+            return Some(GEMINI_CLI_SYNC_PLAN_KIND);
+        }
+        if path == "/v1internal:countTokens" {
+            return Some(GEMINI_RESOURCE_SYNC_PLAN_KIND);
+        }
+    }
+
+    if route_family == Some("gemini") && is_gemini_generate_content_route_kind(route_kind) {
+        if *method == Method::POST && path.ends_with(":generateContent") {
+            return Some(resolve_gemini_generate_content_plan_kind(
+                request_auth_channel,
+                GEMINI_CHAT_SYNC_PLAN_KIND,
+                GEMINI_CLI_SYNC_PLAN_KIND,
+            ));
+        }
+        if (*method == Method::POST
+            && (path.ends_with(":countTokens")
+                || path.ends_with(":computeTokens")
+                || path.ends_with(":predict")
+                || path.ends_with(":batchGenerateContent")))
+            || path == "/v1beta/batches"
+            || path.starts_with("/v1beta/batches/")
+            || path == "/v1beta/cachedContents"
+            || path.starts_with("/v1beta/cachedContents/")
+            || path == "/v1beta/fileSearchStores"
+            || path.starts_with("/v1beta/fileSearchStores/")
+            || path == "/v1beta/corpora"
+            || path.starts_with("/v1beta/corpora/")
+            || path == "/v1beta/tunedModels"
+            || path.starts_with("/v1beta/tunedModels/")
+        {
+            return Some(GEMINI_RESOURCE_SYNC_PLAN_KIND);
+        }
     }
 
     if route_family == Some("gemini") && route_kind == Some("files") {
-        if *method == Method::POST && path == "/upload/v1beta/files" {
+        if (matches!(method, &Method::POST | &Method::PUT)
+            && matches!(path, "/upload/v1beta/files" | "/upload/v1/files"))
+            || (*method == Method::POST
+                && matches!(path, "/v1beta/files:register" | "/v1/files:register"))
+        {
             return Some(GEMINI_FILES_UPLOAD_PLAN_KIND);
         }
-        if *method == Method::GET && path == "/v1beta/files" {
+        if *method == Method::GET && matches!(path, "/v1beta/files" | "/v1/files") {
             return Some(GEMINI_FILES_LIST_PLAN_KIND);
         }
         if *method == Method::GET
-            && path.starts_with("/v1beta/files/")
+            && (path.starts_with("/v1beta/files/") || path.starts_with("/v1/files/"))
             && !path.ends_with(":download")
         {
             return Some(GEMINI_FILES_GET_PLAN_KIND);
         }
         if *method == Method::DELETE
-            && path.starts_with("/v1beta/files/")
+            && (path.starts_with("/v1beta/files/") || path.starts_with("/v1/files/"))
             && !path.ends_with(":download")
         {
             return Some(GEMINI_FILES_DELETE_PLAN_KIND);
@@ -644,6 +763,28 @@ pub fn is_matching_stream_http_request(
         return is_openai_image_stream_request(parts, body_json, body_base64);
     }
 
+    if matches!(
+        plan_kind,
+        CLAUDE_RESOURCE_STREAM_PLAN_KIND
+            | OPENAI_RESPONSES_RESOURCE_STREAM_PLAN_KIND
+            | GEMINI_INTERACTIONS_RESOURCE_STREAM_PLAN_KIND
+    ) {
+        let accept_sse = parts
+            .headers
+            .get(http::header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
+        let query_stream = parts.uri.query().is_some_and(|query| {
+            form_urlencoded::parse(query.as_bytes())
+                .any(|(key, value)| key.eq_ignore_ascii_case("stream") && value == "true")
+        });
+        let body_stream = body_json
+            .get("stream")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        return accept_sse || query_stream || body_stream;
+    }
+
     is_matching_stream_request(plan_kind, parts.uri.path(), body_json)
 }
 
@@ -662,6 +803,17 @@ pub fn supports_sync_execution_decision_kind(plan_kind: &str) -> bool {
             | CLAUDE_CHAT_SYNC_PLAN_KIND
             | CLAUDE_CLI_SYNC_PLAN_KIND
             | CLAUDE_COUNT_TOKENS_SYNC_PLAN_KIND
+            | CLAUDE_RESOURCE_SYNC_PLAN_KIND
+            | OPENAI_RESPONSES_RESOURCE_SYNC_PLAN_KIND
+            | OPENAI_CHAT_RESOURCE_SYNC_PLAN_KIND
+            | OPENAI_REALTIME_RESOURCE_SYNC_PLAN_KIND
+            | OPENAI_IMAGE_RESOURCE_SYNC_PLAN_KIND
+            | OPENAI_TRANSCRIPTION_RESOURCE_SYNC_PLAN_KIND
+            | OPENAI_VIDEO_RESOURCE_SYNC_PLAN_KIND
+            | GEMINI_RESOURCE_SYNC_PLAN_KIND
+            | GEMINI_EMBEDDING_RESOURCE_SYNC_PLAN_KIND
+            | GEMINI_INTERACTIONS_RESOURCE_SYNC_PLAN_KIND
+            | GEMINI_VIDEO_RESOURCE_SYNC_PLAN_KIND
             | GEMINI_CHAT_SYNC_PLAN_KIND
             | GEMINI_CLI_SYNC_PLAN_KIND
             | GEMINI_EMBEDDING_SYNC_PLAN_KIND
@@ -689,13 +841,16 @@ pub fn supports_stream_execution_decision_kind(plan_kind: &str) -> bool {
             | CODEX_LIVE_STREAM_PLAN_KIND
             | OPENAI_REALTIME_STREAM_PLAN_KIND
             | CLAUDE_CHAT_STREAM_PLAN_KIND
+            | CLAUDE_RESOURCE_STREAM_PLAN_KIND
             | GEMINI_CHAT_STREAM_PLAN_KIND
             | OPENAI_RESPONSES_STREAM_PLAN_KIND
+            | OPENAI_RESPONSES_RESOURCE_STREAM_PLAN_KIND
             | OPENAI_IMAGE_STREAM_PLAN_KIND
             | OPENAI_TRANSCRIPTION_STREAM_PLAN_KIND
             | CLAUDE_CLI_STREAM_PLAN_KIND
             | GEMINI_CLI_STREAM_PLAN_KIND
             | GEMINI_INTERACTIONS_STREAM_PLAN_KIND
+            | GEMINI_INTERACTIONS_RESOURCE_STREAM_PLAN_KIND
             | GEMINI_FILES_DOWNLOAD_PLAN_KIND
             | OPENAI_VIDEO_CONTENT_PLAN_KIND
     )
@@ -1233,7 +1388,7 @@ mod tests {
                 &Method::POST,
                 "/v1/images/variations",
             ),
-            None
+            Some(super::OPENAI_IMAGE_RESOURCE_SYNC_PLAN_KIND)
         );
         assert!(supports_sync_execution_decision_kind(
             OPENAI_IMAGE_SYNC_PLAN_KIND

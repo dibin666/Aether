@@ -1666,8 +1666,8 @@ async fn run_openai_realtime_websocket_frontdoor_scenario() {
         Some("openai_realtime")
     );
     assert!(realtime_usage.usage_available());
-    assert!(!realtime_usage.usage_pricing_available());
-    assert_eq!(realtime_usage.billing_status, "void");
+    assert!(realtime_usage.usage_pricing_available());
+    assert_eq!(realtime_usage.billing_status, "pending");
     assert_eq!(realtime_usage.input_tokens, 12);
     assert_eq!(realtime_usage.output_tokens, 7);
     assert_eq!(realtime_usage.total_tokens, 19);
@@ -3672,7 +3672,7 @@ async fn gateway_rejects_image_request_above_gateway_limit_without_hitting_fallb
 }
 
 #[tokio::test]
-async fn gateway_does_not_mount_image_variation_route_without_hitting_fallback_probe() {
+async fn gateway_mounts_image_variation_route_without_hitting_fallback_probe() {
     let fallback_probe_hits = Arc::new(Mutex::new(0usize));
     let fallback_probe_hits_clone = Arc::clone(&fallback_probe_hits);
     let fallback_probe = Router::new().route(
@@ -3714,7 +3714,7 @@ async fn gateway_does_not_mount_image_variation_route_without_hitting_fallback_p
         .await
         .expect("request should succeed");
 
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(*fallback_probe_hits.lock().expect("mutex should lock"), 0);
 
     gateway_handle.abort();

@@ -660,4 +660,38 @@ mod tests {
             .expect("nullable prompt cache fields should be omitted semantically");
         }
     }
+
+    #[test]
+    fn gpt_6_models_inherit_prompt_cache_options_contract() {
+        for model in ["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra"] {
+            let options = json!({
+                "model": model,
+                "prompt_cache_options": {"mode": "explicit", "ttl": "30m"},
+                "messages": [{"role": "user", "content": "hello"}]
+            });
+            validate_openai_prompt_cache_request("openai:chat", model, &options)
+                .expect("GPT-6 models should accept prompt_cache_options");
+            assert_eq!(
+                resolve_openai_prompt_cache_ttl_minutes(
+                    "openai:responses",
+                    model,
+                    model,
+                    &json!({"model": model})
+                ),
+                Some(30)
+            );
+            let legacy = json!({
+                "model": model,
+                "prompt_cache_retention": "24h"
+            });
+            let error = validate_openai_prompt_cache_request("openai:responses", model, &legacy)
+                .expect_err(
+                    "GPT-6 should prefer prompt_cache_options.ttl over prompt_cache_retention",
+                );
+            assert_eq!(
+                error.kind,
+                OpenAiPromptCacheViolationKind::UnsupportedForModel
+            );
+        }
+    }
 }

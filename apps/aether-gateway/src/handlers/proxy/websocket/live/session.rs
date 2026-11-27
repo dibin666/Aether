@@ -214,9 +214,9 @@ pub(super) async fn prepare_live_websocket(
         return Err(preflight_rejection(
             context,
             "unknown",
-            StatusCode::NOT_IMPLEMENTED,
-            "usage_settlement_unavailable",
-            "Codex Live is unavailable for finite-balance keys until Frameless usage settlement is supported",
+            StatusCode::PAYMENT_REQUIRED,
+            "insufficient_balance",
+            "Insufficient balance for Codex Live session",
         ));
     }
     if context.uri.path() == LEGACY_LIVE_CALL_PATH {

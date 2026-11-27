@@ -4,7 +4,10 @@ use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aether_data_contracts::repository::candidate_selection::StoredMinimalCandidateSelectionRow;
-use axum::{body::Body, response::Response};
+use axum::{
+    body::Body,
+    response::{IntoResponse, Response},
+};
 use serde_json::Value;
 use tokio::time::timeout;
 use tracing::warn;
@@ -253,12 +256,19 @@ async fn list_model_rows_for_client_format(
     } else {
         models_query_api_formats(api_format)
     };
-    for query_format in query_api_formats {
-        let rows = await_models_route_read(
-            "candidate_selection_by_api_format",
-            state.list_minimal_candidate_selection_rows_for_api_format(query_format),
-        )
-        .await?;
+    let fetched = futures_util::future::join_all(query_api_formats.iter().copied().map(
+        |query_format| async move {
+            let rows = await_models_route_read(
+                "candidate_selection_by_api_format",
+                state.list_minimal_candidate_selection_rows_for_api_format(query_format),
+            )
+            .await?;
+            Some((query_format, rows))
+        },
+    ))
+    .await;
+    for entry in fetched {
+        let (query_format, rows) = entry?;
         let mut filtered = if is_codex_models_api_format(api_format) {
             filter_eligible_model_rows(rows, auth_snapshot, query_format)
         } else {
@@ -288,15 +298,23 @@ async fn list_model_rows_for_client_format_and_global_model(
     auth_snapshot: Option<&crate::data::auth::GatewayAuthApiKeySnapshot>,
 ) -> Option<Vec<StoredMinimalCandidateSelectionRow>> {
     let mut collected = Vec::new();
-    for query_format in models_query_api_formats(api_format) {
-        let rows = await_models_route_read(
-            "candidate_selection_by_global_model",
-            state.list_minimal_candidate_selection_rows_for_api_format_and_global_model(
-                query_format,
-                global_model_name,
-            ),
-        )
-        .await?;
+    let fetched =
+        futures_util::future::join_all(models_query_api_formats(api_format).iter().copied().map(
+            |query_format| async move {
+                let rows = await_models_route_read(
+                    "candidate_selection_by_global_model",
+                    state.list_minimal_candidate_selection_rows_for_api_format_and_global_model(
+                        query_format,
+                        global_model_name,
+                    ),
+                )
+                .await?;
+                Some((query_format, rows))
+            },
+        ))
+        .await;
+    for entry in fetched {
+        let (query_format, rows) = entry?;
         let mut filtered = filter_rows_for_models(rows, auth_snapshot, query_format);
         collected.append(&mut filtered);
     }
@@ -354,6 +372,29 @@ pub(super) async fn maybe_build_local_models_route_response(
     if !auth_snapshot.currently_usable {
         return Some(build_models_auth_error_response(api_format));
     }
+    let api_format = if api_format == "openai:chat" {
+        let allowed = auth_snapshot.effective_allowed_api_formats();
+        if let Some(allowed) = allowed {
+            let allows_claude = allowed
+                .iter()
+                .any(|f| crate::ai_serving::normalize_api_format_alias(f) == "claude:messages");
+            let allows_openai = allowed.iter().any(|f| {
+                matches!(
+                    crate::ai_serving::normalize_api_format_alias(f).as_str(),
+                    "openai:chat" | "openai:responses" | "openai:responses:compact"
+                )
+            });
+            if allows_claude && !allows_openai {
+                "claude:messages"
+            } else {
+                api_format
+            }
+        } else {
+            api_format
+        }
+    } else {
+        api_format
+    };
     let auth_snapshot = Some(auth_snapshot);
 
     match decision.route_kind.as_deref() {
@@ -458,12 +499,76 @@ pub(super) async fn maybe_build_local_models_route_response(
             let Some(row) = rows.first() else {
                 return Some(build_models_not_found_response(&model_id, api_format));
             };
+            if is_codex_models_api_format(api_format) && rows.iter().any(is_codex_provider_row) {
+                let codex_rows: Vec<_> = rows
+                    .iter()
+                    .filter(|r| is_codex_provider_row(r))
+                    .cloned()
+                    .collect();
+                let raw_client_version = query_param_value(
+                    request_context.request_query_string.as_deref(),
+                    "client_version",
+                );
+                let client_version = crate::model_fetch::normalize_codex_client_version(
+                    raw_client_version.as_deref(),
+                );
+                let targets = crate::model_fetch::codex_catalog_targets(&codex_rows);
+                let (cards, etag) =
+                    load_codex_model_cards(state, &codex_rows, &targets, client_version).await;
+                if let Some(card) = cards.into_iter().find(|card| {
+                    card.get("slug")
+                        .and_then(Value::as_str)
+                        .is_some_and(|slug| slug.eq_ignore_ascii_case(&model_id))
+                }) {
+                    let mut response = axum::Json(card).into_response();
+                    if let Some(etag) =
+                        etag.and_then(|value| http::HeaderValue::from_str(&value).ok())
+                    {
+                        response.headers_mut().insert(http::header::ETAG, etag);
+                    }
+                    return Some(response);
+                }
+            }
             let response = match api_format {
                 "claude:messages" => build_claude_model_detail_response(row),
                 "gemini:generate_content" => build_gemini_model_detail_response(row),
                 _ => build_openai_model_detail_response(row),
             };
             Some(response)
+        }
+        Some("delete") => {
+            let model_id = models_detail_id(&request_context.request_path)?;
+            let rows = match list_model_rows_for_client_format_and_global_model(
+                state,
+                api_format,
+                &model_id,
+                auth_snapshot,
+            )
+            .await
+            {
+                Some(rows) => rows,
+                None => {
+                    return Some(build_models_read_fallback_response(
+                        request_context,
+                        api_format,
+                    ))
+                }
+            };
+            if rows.is_empty() {
+                return Some(build_models_not_found_response(&model_id, api_format));
+            }
+            Some((
+                http::StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({
+                    "error": {
+                        "message": format!("You do not have permission to delete model '{model_id}'"),
+                        "type": "invalid_request_error",
+                        "param": "model",
+                        "code": "model_delete_not_supported"
+                    }
+                })),
+            )
+                .into_response())
         }
         _ => Some(build_models_auth_error_response(api_format)),
     }

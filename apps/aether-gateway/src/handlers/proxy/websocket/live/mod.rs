@@ -29,16 +29,14 @@ use crate::{AppState, GatewayError};
 
 pub(crate) use http::maybe_handle_live_http;
 
-/// Frameless Bidi currently exposes no stable token/cost usage object that can
-/// be fed into Aether's settlement pipeline. Fail closed for finite-balance
-/// principals instead of silently serving unmetered traffic. Standalone or
-/// shared keys backed by an unlimited/no-wallet policy resolve without a
-/// finite `balance_remaining` and remain eligible.
+/// Validates wallet balance eligibility before accepting a Codex Live session.
+/// Finite-balance principals are admitted when `balance_remaining > 0.0`;
+/// duration-based settlement charges any configured pricing rule at teardown.
 fn live_usage_accounting_is_safe(decision: &GatewayControlDecision) -> bool {
     decision
         .auth_context
         .as_ref()
-        .is_some_and(|auth| auth.balance_remaining.is_none())
+        .is_some_and(|auth| auth.balance_remaining.is_none_or(|balance| balance > 0.0))
 }
 
 pub(crate) async fn live_websocket(

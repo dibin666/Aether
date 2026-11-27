@@ -17,7 +17,7 @@ use crate::{
         claude_system_to_canonical_instructions, claude_thinking_to_canonical,
         claude_tool_choice_to_canonical, claude_tools_to_canonical,
         compact_canonical_claude_messages, insert_f64, mark_claude_messages_request_source,
-        namespace_extension_object, CanonicalRequest,
+        namespace_extension_object, CanonicalRequest, CanonicalResponseFormat,
     },
 };
 
@@ -64,6 +64,13 @@ pub fn from_raw(body_json: &Value) -> Option<CanonicalRequest> {
     canonical.parallel_tool_calls = claude_parallel_tool_calls(request.get("tool_choice"));
     canonical.metadata = request.get("metadata").cloned();
     canonical.thinking = claude_thinking_to_canonical(request);
+    canonical.response_format = claude_output_config_format_to_canonical(
+        request
+            .get("output_config")
+            .and_then(Value::as_object)
+            .and_then(|config| config.get("format"))
+            .or_else(|| request.get("output_format")),
+    );
 
     canonical.extensions = claude_extensions(
         request,
@@ -83,6 +90,7 @@ pub fn from_raw(body_json: &Value) -> Option<CanonicalRequest> {
             "metadata",
             "thinking",
             "output_config",
+            "output_format",
         ],
     );
     mark_claude_messages_request_source(&mut canonical.extensions);
@@ -99,6 +107,85 @@ pub fn from_raw(body_json: &Value) -> Option<CanonicalRequest> {
             .insert("output_config".to_string(), output_config);
     }
     Some(canonical)
+}
+
+fn claude_output_config_format_to_canonical(
+    value: Option<&Value>,
+) -> Option<CanonicalResponseFormat> {
+    let format_obj = value?.as_object()?;
+    let format_type = format_obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let mut extensions = std::collections::BTreeMap::new();
+    extensions.insert(
+        "claude".to_string(),
+        json!({ "raw_format": Value::Object(format_obj.clone()) }),
+    );
+    if format_type == "json_schema" {
+        let schema = format_obj.get("schema").cloned();
+        let json_schema = schema.map(|schema| {
+            json!({
+                "name": "response",
+                "schema": schema,
+                "strict": true,
+            })
+        });
+        return Some(CanonicalResponseFormat {
+            format_type: "json_schema".to_string(),
+            json_schema,
+            extensions,
+        });
+    }
+    Some(CanonicalResponseFormat {
+        format_type: format_type.to_string(),
+        json_schema: format_obj.get("schema").cloned(),
+        extensions,
+    })
+}
+
+fn canonical_response_format_to_claude_output_format(
+    response_format: &CanonicalResponseFormat,
+) -> Option<Value> {
+    if let Some(raw_format) = response_format
+        .extensions
+        .get("claude")
+        .and_then(Value::as_object)
+        .and_then(|ext| ext.get("raw_format"))
+        .filter(|value| value.is_object())
+    {
+        return Some(raw_format.clone());
+    }
+    match response_format
+        .format_type
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "json_schema" => {
+            let schema = response_format
+                .json_schema
+                .as_ref()
+                .and_then(|value| {
+                    value
+                        .as_object()
+                        .and_then(|obj| obj.get("schema"))
+                        .cloned()
+                        .or_else(|| Some(value.clone()))
+                })
+                .unwrap_or_else(|| json!({ "type": "object" }));
+            Some(json!({
+                "type": "json_schema",
+                "schema": schema,
+            }))
+        }
+        "json_object" => Some(json!({
+            "type": "json_schema",
+            "schema": { "type": "object" },
+        })),
+        _ => None,
+    }
 }
 
 pub fn to_raw(
@@ -154,34 +241,69 @@ pub fn to_raw(
     if let Some(metadata) = canonical.metadata.clone() {
         output.insert("metadata".to_string(), metadata);
     }
+    let mut output_config_map = canonical
+        .extensions
+        .get("claude")
+        .and_then(Value::as_object)
+        .and_then(|ext| ext.get("output_config"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
     if let Some(thinking) = canonical.thinking.as_ref() {
+        let claude_thinking_ext = thinking.extensions.get("claude").and_then(Value::as_object);
+        let explicit_thinking_type = claude_thinking_ext
+            .and_then(|ext| ext.get("type"))
+            .and_then(Value::as_str);
+        let thinking_display = claude_thinking_ext
+            .and_then(|ext| ext.get("display"))
+            .and_then(Value::as_str);
         let openai_effort = canonical_openai_reasoning_effort(thinking);
         let budget_tokens = thinking
             .budget_tokens
             .or_else(|| openai_effort.and_then(map_openai_reasoning_effort_to_thinking_budget));
-        let uses_adaptive = claude_model_uses_adaptive_effort(mapped_model)
+        let uses_adaptive = explicit_thinking_type == Some("adaptive")
+            || claude_model_uses_adaptive_effort(mapped_model)
             || claude_model_uses_adaptive_effort(canonical.model.as_str());
-        if thinking.enabled || budget_tokens.is_some() {
-            let thinking_config = if uses_adaptive {
-                json!({"type": "adaptive"})
+        if explicit_thinking_type == Some("disabled") {
+            output.insert("thinking".to_string(), json!({ "type": "disabled" }));
+        } else if thinking.enabled || budget_tokens.is_some() {
+            let mut thinking_obj = Map::new();
+            if uses_adaptive {
+                thinking_obj.insert("type".to_string(), Value::String("adaptive".to_string()));
             } else {
-                json!({
-                    "type": "enabled",
-                    "budget_tokens": budget_tokens.unwrap_or(1024),
-                })
-            };
-            output.insert("thinking".to_string(), thinking_config);
+                thinking_obj.insert("type".to_string(), Value::String("enabled".to_string()));
+                thinking_obj.insert(
+                    "budget_tokens".to_string(),
+                    Value::from(budget_tokens.unwrap_or(1024)),
+                );
+            }
+            if let Some(display) = thinking_display.filter(|value| !value.trim().is_empty()) {
+                thinking_obj.insert("display".to_string(), Value::String(display.to_string()));
+            }
+            output.insert("thinking".to_string(), Value::Object(thinking_obj));
         }
         if let Some(output_effort) =
             openai_effort.and_then(map_openai_reasoning_effort_to_claude_output)
         {
-            output.insert(
-                "output_config".to_string(),
-                json!({
-                    "effort": output_effort,
-                }),
+            output_config_map.insert(
+                "effort".to_string(),
+                Value::String(output_effort.to_string()),
             );
         }
+    }
+    if let Some(response_format) = canonical.response_format.as_ref() {
+        if let Some(format_value) =
+            canonical_response_format_to_claude_output_format(response_format)
+        {
+            output_config_map.insert("format".to_string(), format_value);
+        }
+    }
+    if !output_config_map.is_empty() {
+        output.insert(
+            "output_config".to_string(),
+            Value::Object(output_config_map),
+        );
     }
     output.extend(namespace_extension_object(
         &canonical.extensions,

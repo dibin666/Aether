@@ -7,7 +7,7 @@ use crate::auth::{build_passthrough_headers_with_auth, resolve_local_gemini_auth
 use crate::policy::local_gemini_transport_unsupported_reason_with_network;
 use crate::rules::{
     apply_local_body_rules_with_request_headers, apply_local_header_rules_with_request_headers,
-    body_rules_have_enabled_rules,
+    body_rules_apply_to_non_json_upload,
 };
 use crate::snapshot::GatewayProviderTransportSnapshot;
 use crate::url::build_gemini_files_passthrough_url;
@@ -146,8 +146,18 @@ pub fn build_gemini_files_request_body(
     } else {
         None
     };
-    if provider_request_body_base64.is_some() && body_rules_have_enabled_rules(body_rules) {
-        return Err(GeminiFilesRequestBodyError::BodyRulesUnsupportedForBinaryUpload);
+    if let Some(encoded) = provider_request_body_base64.as_deref() {
+        let content_type = request_headers
+            .and_then(|headers| headers.get(http::header::CONTENT_TYPE))
+            .and_then(|value| value.to_str().ok());
+        if body_rules_apply_to_non_json_upload(
+            body_rules,
+            request_headers,
+            content_type,
+            Some(encoded),
+        ) {
+            return Err(GeminiFilesRequestBodyError::BodyRulesUnsupportedForBinaryUpload);
+        }
     }
     if let Some(body) = provider_request_body.as_mut() {
         if !apply_local_body_rules_with_request_headers(

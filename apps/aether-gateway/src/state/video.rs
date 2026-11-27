@@ -231,6 +231,55 @@ impl AppState {
             .map_err(|err| GatewayError::Internal(err.to_string()))
     }
 
+    pub(crate) async fn mark_video_task_deleted(
+        &self,
+        task: &StoredVideoTask,
+        deleted_at_unix_secs: u64,
+    ) -> Result<Option<StoredVideoTask>, GatewayError> {
+        self.data
+            .upsert_video_task(UpsertVideoTask {
+                id: task.id.clone(),
+                short_id: task.short_id.clone(),
+                request_id: task.request_id.clone(),
+                user_id: task.user_id.clone(),
+                api_key_id: task.api_key_id.clone(),
+                username: task.username.clone(),
+                api_key_name: task.api_key_name.clone(),
+                external_task_id: task.external_task_id.clone(),
+                provider_id: task.provider_id.clone(),
+                endpoint_id: task.endpoint_id.clone(),
+                key_id: task.key_id.clone(),
+                client_api_format: task.client_api_format.clone(),
+                provider_api_format: task.provider_api_format.clone(),
+                format_converted: task.format_converted,
+                model: task.model.clone(),
+                prompt: task.prompt.clone(),
+                original_request_body: None,
+                duration_seconds: task.duration_seconds,
+                resolution: task.resolution.clone(),
+                aspect_ratio: task.aspect_ratio.clone(),
+                size: task.size.clone(),
+                status: aether_data_contracts::repository::video_tasks::VideoTaskStatus::Deleted,
+                progress_percent: task.progress_percent,
+                progress_message: None,
+                retry_count: task.retry_count,
+                poll_interval_seconds: task.poll_interval_seconds,
+                next_poll_at_unix_secs: None,
+                poll_count: task.poll_count,
+                max_poll_count: task.max_poll_count,
+                created_at_unix_ms: task.created_at_unix_ms,
+                submitted_at_unix_secs: task.submitted_at_unix_secs,
+                completed_at_unix_secs: task.completed_at_unix_secs.or(Some(deleted_at_unix_secs)),
+                updated_at_unix_secs: deleted_at_unix_secs,
+                error_code: task.error_code.clone(),
+                error_message: None,
+                video_url: task.video_url.clone(),
+                request_metadata: None,
+            })
+            .await
+            .map_err(|err| GatewayError::Internal(err.to_string()))
+    }
+
     pub(crate) async fn list_video_task_page(
         &self,
         filter: &VideoTaskQueryFilter,

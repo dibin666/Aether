@@ -251,8 +251,19 @@ pub(super) fn detect_public_models_auth_signature(uri: &Uri, headers: &http::Hea
     let has_claude_key = header_value_str(headers, "x-api-key")
         .or_else(|| header_value_str(headers, "api-key"))
         .is_some();
+    let has_bearer_auth = header_value_str(headers, http::header::AUTHORIZATION.as_str())
+        .is_some_and(|value| {
+            value
+                .trim()
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+        });
     let has_anthropic_version = header_value_str(headers, "anthropic-version").is_some();
-    if has_claude_key && has_anthropic_version {
+    let has_anthropic_beta = header_value_str(headers, "anthropic-beta").is_some();
+    if (has_anthropic_version && (has_claude_key || has_bearer_auth))
+        || has_claude_key
+        || has_anthropic_beta
+    {
         return "claude:messages".to_string();
     }
 
@@ -322,11 +333,21 @@ pub(super) fn is_gemini_models_route(path: &str) -> bool {
             || path.contains(":streamGenerateContent")
             || path.contains(":embedContent")
             || path.contains(":batchEmbedContents")
-            || path.contains(":predictLongRunning"))
+            || path.contains(":asyncBatchEmbedContent")
+            || path.contains(":predictLongRunning")
+            || path.contains(":fetchPredictOperation")
+            || path.contains(":countTokens")
+            || path.contains(":computeTokens")
+            || path.contains(":predict")
+            || path.contains(":batchGenerateContent")
+            || path.contains(":bidiGenerateContent"))
 }
 
 pub(super) fn is_gemini_operation_route(path: &str) -> bool {
-    (path.starts_with("/v1beta/models/") && path.contains("/operations/"))
+    ((path.starts_with("/v1/models/") || path.starts_with("/v1beta/models/"))
+        && path.contains("/operations/"))
         || path == "/v1beta/operations"
         || path.starts_with("/v1beta/operations/")
+        || path == "/v1/operations"
+        || path.starts_with("/v1/operations/")
 }

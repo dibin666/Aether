@@ -35,6 +35,7 @@ pub enum ApiOperation {
     ClaudeCountTokens,
     OpenAiResponsesCompact,
     OpenAiMemoriesSummarize,
+    ResourcePassthrough,
 }
 
 impl ApiOperation {
@@ -44,7 +45,12 @@ impl ApiOperation {
             Self::ClaudeCountTokens => "count_tokens",
             Self::OpenAiResponsesCompact => "compact",
             Self::OpenAiMemoriesSummarize => "trace_summarize",
+            Self::ResourcePassthrough => "resource_passthrough",
         }
+    }
+
+    pub const fn is_resource_passthrough(self) -> bool {
+        matches!(self, Self::ResourcePassthrough)
     }
 }
 

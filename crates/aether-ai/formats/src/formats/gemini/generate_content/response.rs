@@ -144,7 +144,10 @@ pub(crate) fn gemini_grounding_citations(grounding: &Value, text: &str) -> Vec<V
 }
 
 fn gemini_grounding_chunk_source(chunk: &Value) -> Option<(&str, Option<&str>)> {
-    let source = chunk.get("web").or_else(|| chunk.get("retrievedContext"))?;
+    let source = chunk
+        .get("web")
+        .or_else(|| chunk.get("retrievedContext"))
+        .or_else(|| chunk.get("maps"))?;
     let uri = source
         .get("uri")
         .or_else(|| source.get("url"))

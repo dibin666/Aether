@@ -41,18 +41,45 @@ pub fn build_gemini_image_request_body_from_openai_image_request(
     if mapped_model.is_empty() {
         return None;
     }
-    if normalized_request_has_mask(normalized_request) {
-        return None;
-    }
-
     let prompt = normalized_request_prompt(normalized_request)
         .unwrap_or_else(|| "Generate a high quality image.".to_string());
+    let tool = normalized_request_tool(normalized_request);
+    let mut prompt_hints = Vec::new();
+    if let Some(quality) = tool
+        .get("quality")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != "auto")
+    {
+        prompt_hints.push(format!("Quality: {quality}"));
+    }
+    if let Some(background) = tool
+        .get("background")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != "auto")
+    {
+        prompt_hints.push(format!("Background: {background}"));
+    }
+    if normalized_request_has_mask(normalized_request) {
+        prompt_hints.push("Edit only within the provided mask region.".to_string());
+    }
+    let combined_prompt = if prompt_hints.is_empty() || prompt.trim().is_empty() {
+        prompt
+    } else {
+        format!("{}\n\n[{}]", prompt.trim_end(), prompt_hints.join("; "))
+    };
     let mut parts = Vec::new();
-    if !prompt.trim().is_empty() {
-        parts.push(json!({ "text": prompt }));
+    if !combined_prompt.trim().is_empty() {
+        parts.push(json!({ "text": combined_prompt }));
     }
     for image in normalized_request_images(normalized_request) {
         if let Some(part) = openai_input_image_to_gemini_part(image) {
+            parts.push(part);
+        }
+    }
+    if let Some(mask) = tool.get("input_image_mask") {
+        if let Some(part) = openai_input_image_to_gemini_part(mask.clone()) {
             parts.push(part);
         }
     }
@@ -62,13 +89,27 @@ pub fn build_gemini_image_request_body_from_openai_image_request(
 
     let mut generation_config = Map::new();
     generation_config.insert("responseModalities".to_string(), json!(["TEXT", "IMAGE"]));
-    if let Some(size) = normalized_request_tool(normalized_request)
+    if let Some(n) = normalized_request.image_count.filter(|count| *count > 1) {
+        generation_config.insert("candidateCount".to_string(), json!(n));
+    }
+    if let Some(size) = tool
         .get("size")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.is_empty() && *value != "auto")
     {
-        generation_config.insert("imageSize".to_string(), Value::String(size.to_string()));
+        let mut image_config = Map::new();
+        if let Some(aspect_ratio) = map_openai_image_size_to_gemini_aspect_ratio(size) {
+            image_config.insert(
+                "aspectRatio".to_string(),
+                Value::String(aspect_ratio.to_string()),
+            );
+        }
+        image_config.insert(
+            "imageSize".to_string(),
+            Value::String(map_openai_image_size_to_gemini_image_size(size).to_string()),
+        );
+        generation_config.insert("imageConfig".to_string(), Value::Object(image_config));
     }
 
     let body_json = json!({
@@ -684,6 +725,25 @@ fn normalized_request_has_mask(
     request: &crate::formats::openai::image::request::NormalizedOpenAiImageRequest,
 ) -> bool {
     normalized_request_tool(request).contains_key("input_image_mask")
+}
+
+fn map_openai_image_size_to_gemini_aspect_ratio(size: &str) -> Option<&'static str> {
+    match size.trim() {
+        "256x256" | "512x512" | "1024x1024" | "2048x2048" => Some("1:1"),
+        "1536x1024" => Some("3:2"),
+        "1024x1536" => Some("2:3"),
+        "1792x1024" => Some("16:9"),
+        "1024x1792" => Some("9:16"),
+        _ => None,
+    }
+}
+
+fn map_openai_image_size_to_gemini_image_size(size: &str) -> &str {
+    match size.trim() {
+        "256x256" | "512x512" | "1024x1024" => "1K",
+        "1536x1024" | "1024x1536" | "1792x1024" | "1024x1792" | "2048x2048" => "2K",
+        other => other,
+    }
 }
 
 fn openai_input_content_text(content: &Value) -> Option<String> {

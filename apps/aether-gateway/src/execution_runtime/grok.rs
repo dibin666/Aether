@@ -1109,6 +1109,7 @@ fn grok_canonical_usage(usage: GrokUsageEstimate) -> StreamingCanonicalUsage {
         cache_creation_ephemeral_1h_tokens: 0,
         cache_read_tokens: 0,
         reasoning_tokens: usage.reasoning_tokens,
+        ..StreamingCanonicalUsage::default()
     }
 }
 

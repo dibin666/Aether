@@ -1,8 +1,8 @@
 # OpenAI / Claude / Gemini 接口定义
 
-生成日期：2026-06-03。
+生成日期：2026-11-26。
 
-本文档整理 Aether 当前接入和转换矩阵实际涉及的三类 provider 接口面：OpenAI Chat Completions / Responses / Embeddings / Images，Claude Messages，以及 Gemini GenerateContent / Embeddings / Files / PredictLongRunning 相关接口。它不是三家公司所有管理类、训练类、账单类 API 的全集。
+本文档整理 Aether 当前接入和转换矩阵实际涉及的三类 provider 接口面：OpenAI Chat Completions / Responses / Conversations / Realtime / Audio / Embeddings / Images / Videos / Models，Claude Messages / Batches / Skills / Files，以及 Gemini GenerateContent / Interactions / Decisions / Embeddings / Files / Batches / CachedContents / FileSearchStores / Corpora / TunedModels / PredictLongRunning / Operations 相关接口。它不是三家公司所有管理类、训练类、账单类 API 的全集。
 
 这是 schema inventory / audit input，不是运行时代码的字段 allowlist。Provider 官方新增字段时，同格式运行时路径仍按原始 body 透传；canonical same-format roundtrip 通过 provider extension 保留未映射字段；跨格式转换只有在存在显式语义映射时才开放，否则 fail closed。刷新本文档只用于更新审计基线和决定是否新增跨格式映射。
 
@@ -10,9 +10,9 @@
 
 | Provider | 结构化来源 | 官方参考 | 本文档覆盖 |
 | --- | --- | --- | --- |
-| OpenAI | OpenAI OpenAPI `2.3.0` / `OpenAI API` | https://platform.openai.com/docs/api-reference | `/v1/chat/completions`, `/v1/responses`, `/v1/responses/compact`, `/v1/embeddings`, `/v1/images/*` |
-| Claude / Anthropic | `anthropic-sdk-typescript` 中由 Anthropic OpenAPI 生成的 `messages.ts` | https://docs.anthropic.com/en/api/messages | `/v1/messages`, `/v1/messages/count_tokens`, Messages streaming events |
-| Gemini | Google Generative Language Discovery `v1beta` / `Gemini API` | https://ai.google.dev/api | `generateContent`, `streamGenerateContent`, `embedContent`, `batchEmbedContents`, files, count tokens, predict long-running |
+| OpenAI | OpenAI OpenAPI `2.3.0` / `OpenAI API` (2026-11-26 基线) | https://platform.openai.com/docs/api-reference | `/v1/chat/completions*`, `/v1/responses*`, `/v1/conversations*`, `/v1/memories/trace_summarize`, `/v1/realtime*`, `/v1/audio/*`, `/v1/embeddings`, `/v1/images/*`, `/v1/videos*`, `/v1/models*` |
+| Claude / Anthropic | `anthropic-sdk-typescript` 中由 Anthropic OpenAPI 生成的 `messages.ts` (2026-11-26 基线) | https://docs.anthropic.com/en/api/messages | `/v1/messages`, `/v1/messages/count_tokens`, `/v1/messages/batches*`, `/v1/skills*`, `/v1/files*`, Messages streaming events |
+| Gemini | Google Generative Language Discovery `v1` / `v1beta` / Vertex AI (2026-11-26 基线) | https://ai.google.dev/api | `generateContent`, `streamGenerateContent`, `embedContent`, `batchEmbedContents`, `interactions*`, `batches*`, `cachedContents*`, `fileSearchStores*`, `corpora*`, `tunedModels*`, `files*` (`files:register`), `countTokens`, `predictLongRunning`, `operations*` |
 
 结构化来源 URL：
 
@@ -40,12 +40,21 @@
 | Method | Path | Request content type | Request schema | Response schema |
 | --- | --- | --- | --- | --- |
 | POST | `/chat/completions` | `application/json` | `CreateChatCompletionRequest` | `CreateChatCompletionResponse` / `CreateChatCompletionStreamResponse` |
+| GET/POST/DELETE | `/chat/completions`, `/chat/completions/{id}*` | `application/json` | - | Stored Chat Completions |
 | POST | `/responses` | `application/json` | `CreateResponse` | `Response` / `ResponseStreamEvent` |
 | POST | `/responses/compact` | `application/json, application/x-www-form-urlencoded` | `CompactResponseMethodPublicBody` | `CompactResource` |
+| POST | `/responses/input_tokens` | `application/json` | `CreateResponse` | `ResponseInputTokens` |
+| GET/POST/DELETE | `/responses/{id}`, `/responses/{id}/cancel`, `/responses/{id}/input_items` | `application/json` | - | `Response` / `ResponseItemList` |
+| GET/POST/DELETE | `/conversations`, `/conversations/{id}*` | `application/json` | - | Conversations resource |
+| POST | `/memories/trace_summarize` | `application/json` | `MemoriesTraceSummarizeRequest` | `MemoriesTraceSummarizeResponse` |
+| GET/POST | `/realtime`, `/realtime/calls*`, `/realtime/client_secrets`, `/realtime/sessions`, `/realtime/transcription_sessions` | `application/json, application/sdp, websocket` | Realtime GA / SIP / WebRTC | Realtime session / SDP / WS |
+| POST | `/audio/transcriptions`, `/audio/translations`, `/audio/speech` | `multipart/form-data, application/json` | Audio requests | Transcription / Translation / Audio bytes |
 | POST | `/embeddings` | `application/json` | `CreateEmbeddingRequest` | `CreateEmbeddingResponse` |
 | POST | `/images/generations` | `application/json` | `CreateImageRequest` | `ImagesResponse` / `ImageGenStreamEvent` |
 | POST | `/images/edits` | `multipart/form-data, application/json` | `CreateImageEditRequest` / `EditImageBodyJsonParam` | `ImagesResponse` / `ImageEditStreamEvent` |
 | POST | `/images/variations` | `multipart/form-data` | `CreateImageVariationRequest` | `ImagesResponse` |
+| GET/POST/DELETE | `/videos`, `/videos/{id}*`, `/videos/characters` | `application/json, multipart/form-data` | Video requests | Video task / content / character |
+| GET/DELETE | `/models`, `/models/{model}` | `application/json` | - | Model list / detail / delete guard |
 
 ## OpenAI Schema 字段表
 
@@ -4975,6 +4984,9 @@ Additional properties: `任意 JSON 值`
 | --- | --- | --- | --- | --- |
 | POST | `/v1/messages` | `MessageCreateParams` | `Message` 或 `RawMessageStreamEvent` | 创建非流式或 SSE 流式消息 |
 | POST | `/v1/messages/count_tokens` | `MessageCountTokensParams` | `MessageTokensCount` | 仅计数，不生成消息 |
+| GET/POST/DELETE | `/v1/messages/batches`, `/v1/messages/batches/{id}*` | `MessageBatchCreateParams` | `MessageBatch` / JSONL results | Anthropic Message Batches 完整生命周期 |
+| GET/POST/DELETE | `/v1/skills`, `/v1/skills/{id}*` | `SkillCreateParams` | `Skill` | Anthropic Agent Skills 透传 |
+| GET/POST/DELETE | `/v1/files`, `/v1/files/{id}*` | `multipart/form-data` | `FileMetadata` / content | Anthropic Files API 透传 |
 
 ## Claude / Anthropic TypeScript 字段表
 
@@ -6357,7 +6369,11 @@ Additional properties: `任意 JSON 值`
 | GET | `v1beta/files` | - | `ListFilesResponse` | `gemini files` |
 | GET | `v1beta/{+name}` | - | `File` | `gemini files` |
 | DELETE | `v1beta/{+name}` | - | `Empty` | `gemini files` |
-| POST | `v1beta/{+model}:predictLongRunning` | `PredictLongRunningRequest` | `Operation` | `gemini video` |
+| POST | `v1beta/{+model}:predictLongRunning` | `PredictLongRunningRequest` | `Operation` | `gemini:video` |
+| GET/POST/DELETE | `v1{,beta}/interactions`, `v1{,beta}/interactions/{id}*` | `InteractionCreateRequest` | `Interaction` / SSE | `gemini:interactions` |
+| GET/POST/PATCH/DELETE | `v1beta/batches*`, `v1beta/cachedContents*`, `v1beta/fileSearchStores*`, `v1beta/corpora*`, `v1beta/tunedModels*` | Passthrough | Passthrough | `gemini:generate_content` |
+| POST/PUT | `upload/v1{,beta}/files`, `v1{,beta}/files:register` | Resumable / Media / Register | `File` | `gemini:files` |
+| GET/POST/DELETE | `v1{,beta}/operations*`, `v1{,beta}/models/{model}/operations/{id}*` | - | `Operation` / `ListOperationsResponse` | `gemini:video` |
 
 ## Gemini Schema 字段表
 

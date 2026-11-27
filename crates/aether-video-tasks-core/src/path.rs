@@ -24,7 +24,11 @@ pub fn extract_openai_task_id_from_path(path: &str) -> Option<&str> {
 pub fn extract_gemini_short_id_from_path(path: &str) -> Option<&str> {
     let operations_index = path.find("/operations/")?;
     let suffix = &path[(operations_index + "/operations/".len())..];
-    if suffix.is_empty() || suffix.contains('/') || suffix.ends_with(":cancel") {
+    if suffix.is_empty()
+        || suffix.contains('/')
+        || suffix.ends_with(":cancel")
+        || suffix.ends_with(":wait")
+    {
         return None;
     }
     Some(suffix)

@@ -160,9 +160,17 @@ pub(super) async fn maybe_build_local_openai_image_decision_payload_for_candidat
         mapped_model: resolved.mapped_model,
         prompt_cache_key: None,
         provider_request_headers: resolved.provider_request_headers,
-        provider_request_body: Some(resolved.provider_request_body),
-        provider_request_body_base64: None,
-        content_type: Some("application/json".to_string()),
+        provider_request_body: if resolved.provider_request_body_base64.is_some() {
+            None
+        } else {
+            Some(resolved.provider_request_body)
+        },
+        provider_request_body_base64: resolved.provider_request_body_base64,
+        content_type: Some(
+            resolved
+                .content_type
+                .unwrap_or_else(|| "application/json".to_string()),
+        ),
         content_encoding: request_encoding.content_encoding,
         request_gzip: request_encoding.request_gzip,
         proxy,

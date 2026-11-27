@@ -22,6 +22,7 @@ export interface StartTestParams {
   endpointBaseUrl?: string
   message?: string
   apiKeyIds?: string[]
+  testMode?: string
   applyModelMapping?: boolean
   mappedModelName?: string
   requestHeaders?: Record<string, unknown>
@@ -163,6 +164,7 @@ export function useModelTest(options: UseModelTestOptions) {
       endpoint_id: params.endpointId,
       ...(apiKeyIds ? { api_key_ids: apiKeyIds } : {}),
       ...(message ? { message } : {}),
+      ...(params.testMode && params.testMode !== 'default' ? { test_mode: params.testMode } : {}),
       ...(typeof params.applyModelMapping === 'boolean' ? { apply_model_mapping: params.applyModelMapping } : {}),
       ...(params.mappedModelName ? { mapped_model_name: params.mappedModelName } : {}),
       ...(params.requestHeaders ? { request_headers: params.requestHeaders } : {}),
@@ -275,6 +277,7 @@ export function useModelTest(options: UseModelTestOptions) {
           api_format: params.apiFormat,
           endpoint_id: params.endpointId,
           ...(message ? { message } : {}),
+          ...(params.testMode && params.testMode !== 'default' ? { test_mode: params.testMode } : {}),
           ...(typeof params.applyModelMapping === 'boolean' ? { apply_model_mapping: params.applyModelMapping } : {}),
           ...(params.mappedModelName ? { mapped_model_name: params.mappedModelName } : {}),
           ...(params.requestHeaders ? { request_headers: params.requestHeaders } : {}),

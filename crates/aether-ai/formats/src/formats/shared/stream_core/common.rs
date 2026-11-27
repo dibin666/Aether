@@ -189,6 +189,34 @@ pub fn canonical_usage_from_openai_usage(value: Option<&Value>) -> Option<Canoni
     if input_tokens == 0 && total_tokens > output_tokens {
         input_tokens = total_tokens.saturating_sub(output_tokens);
     }
+    let input_audio_tokens = usage
+        .get("input_tokens_details")
+        .or_else(|| usage.get("prompt_tokens_details"))
+        .and_then(Value::as_object)
+        .and_then(|details| details.get("audio_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_audio_tokens = usage
+        .get("output_tokens_details")
+        .or_else(|| usage.get("completion_tokens_details"))
+        .and_then(Value::as_object)
+        .and_then(|details| details.get("audio_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let accepted_prediction_tokens = usage
+        .get("output_tokens_details")
+        .or_else(|| usage.get("completion_tokens_details"))
+        .and_then(Value::as_object)
+        .and_then(|details| details.get("accepted_prediction_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let rejected_prediction_tokens = usage
+        .get("output_tokens_details")
+        .or_else(|| usage.get("completion_tokens_details"))
+        .and_then(Value::as_object)
+        .and_then(|details| details.get("rejected_prediction_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     Some(CanonicalUsage {
         input_tokens,
         input_tokens_include_cache: cache_read_tokens > 0 || cache_creation_tokens > 0,
@@ -197,6 +225,10 @@ pub fn canonical_usage_from_openai_usage(value: Option<&Value>) -> Option<Canoni
         cache_creation_tokens,
         cache_read_tokens,
         reasoning_tokens,
+        input_audio_tokens,
+        output_audio_tokens,
+        accepted_prediction_tokens,
+        rejected_prediction_tokens,
         ..CanonicalUsage::default()
     })
 }
@@ -358,6 +390,7 @@ pub fn canonical_usage_from_claude_usage(value: Option<&Value>) -> Option<Canoni
         cache_creation_ephemeral_1h_tokens,
         cache_read_tokens,
         reasoning_tokens,
+        ..CanonicalUsage::default()
     })
 }
 

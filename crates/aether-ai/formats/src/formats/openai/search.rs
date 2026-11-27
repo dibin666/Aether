@@ -79,39 +79,51 @@ fn retain_array_object_fields(
 }
 
 pub fn apply_openai_search_request_projection(body: &mut Value, provider_api_format: &str) {
+    apply_openai_search_request_projection_with_passthrough(body, provider_api_format, false);
+}
+
+pub fn apply_openai_search_request_projection_with_passthrough(
+    body: &mut Value,
+    provider_api_format: &str,
+    passthrough_extra: bool,
+) {
     if !crate::api_format_alias_matches(provider_api_format, "openai:search") {
         return;
     }
     let Some(body_object) = body.as_object_mut() else {
         return;
     };
-    body_object.retain(|field, _| REQUEST_FIELDS.contains(&field.as_str()));
+    if !passthrough_extra {
+        body_object.retain(|field, _| REQUEST_FIELDS.contains(&field.as_str()));
+    }
 
-    if let Some(reasoning) = body_object.get_mut("reasoning") {
-        retain_object_fields(reasoning, REASONING_FIELDS);
-    }
-    if let Some(commands) = body_object
-        .get_mut("commands")
-        .and_then(Value::as_object_mut)
-    {
-        commands.retain(|field, _| COMMAND_FIELDS.contains(&field.as_str()));
-        for (key, fields) in COMMAND_ITEM_FIELDS {
-            retain_array_object_fields(commands, key, fields);
+    if !passthrough_extra {
+        if let Some(reasoning) = body_object.get_mut("reasoning") {
+            retain_object_fields(reasoning, REASONING_FIELDS);
         }
-    }
-    if let Some(settings) = body_object
-        .get_mut("settings")
-        .and_then(Value::as_object_mut)
-    {
-        settings.retain(|field, _| SETTINGS_FIELDS.contains(&field.as_str()));
-        if let Some(user_location) = settings.get_mut("user_location") {
-            retain_object_fields(user_location, USER_LOCATION_FIELDS);
+        if let Some(commands) = body_object
+            .get_mut("commands")
+            .and_then(Value::as_object_mut)
+        {
+            commands.retain(|field, _| COMMAND_FIELDS.contains(&field.as_str()));
+            for (key, fields) in COMMAND_ITEM_FIELDS {
+                retain_array_object_fields(commands, key, fields);
+            }
         }
-        if let Some(filters) = settings.get_mut("filters") {
-            retain_object_fields(filters, FILTER_FIELDS);
-        }
-        if let Some(image_settings) = settings.get_mut("image_settings") {
-            retain_object_fields(image_settings, IMAGE_SETTINGS_FIELDS);
+        if let Some(settings) = body_object
+            .get_mut("settings")
+            .and_then(Value::as_object_mut)
+        {
+            settings.retain(|field, _| SETTINGS_FIELDS.contains(&field.as_str()));
+            if let Some(user_location) = settings.get_mut("user_location") {
+                retain_object_fields(user_location, USER_LOCATION_FIELDS);
+            }
+            if let Some(filters) = settings.get_mut("filters") {
+                retain_object_fields(filters, FILTER_FIELDS);
+            }
+            if let Some(image_settings) = settings.get_mut("image_settings") {
+                retain_object_fields(image_settings, IMAGE_SETTINGS_FIELDS);
+            }
         }
     }
 }

@@ -199,6 +199,58 @@ impl ClaudeProviderState {
                             event: CanonicalStreamEvent::ReasoningSignature(signature.to_string()),
                         });
                     }
+                    "citations_delta" => {
+                        let Some(citation) = delta.get("citation").and_then(Value::as_object)
+                        else {
+                            return Ok(out);
+                        };
+                        let mut normalized = Map::new();
+                        if let Some(url) = citation.get("url").and_then(Value::as_str) {
+                            normalized.insert("url".to_string(), Value::String(url.to_string()));
+                        }
+                        if let Some(title) = citation
+                            .get("title")
+                            .or_else(|| citation.get("document_title"))
+                            .and_then(Value::as_str)
+                        {
+                            normalized
+                                .insert("title".to_string(), Value::String(title.to_string()));
+                        }
+                        if let Some(cited_text) = citation.get("cited_text").and_then(Value::as_str)
+                        {
+                            normalized.insert(
+                                "cited_text".to_string(),
+                                Value::String(cited_text.to_string()),
+                            );
+                        }
+                        if let Some(start) = citation
+                            .get("start_char_index")
+                            .or_else(|| citation.get("start_page_number"))
+                            .or_else(|| citation.get("start_block_index"))
+                            .and_then(Value::as_u64)
+                        {
+                            normalized.insert("start_index".to_string(), Value::from(start));
+                        }
+                        if let Some(end) = citation
+                            .get("end_char_index")
+                            .or_else(|| citation.get("end_page_number"))
+                            .or_else(|| citation.get("end_block_index"))
+                            .and_then(Value::as_u64)
+                        {
+                            normalized.insert("end_index".to_string(), Value::from(end));
+                        }
+                        if !normalized.is_empty() {
+                            self.ensure_started(report_context, &mut out);
+                            let (id, model) = self.identity(report_context);
+                            out.push(CanonicalStreamFrame {
+                                id,
+                                model,
+                                event: CanonicalStreamEvent::Citations(vec![Value::Object(
+                                    normalized,
+                                )]),
+                            });
+                        }
+                    }
                     _ => {
                         out.push(
                             self.unknown_frame(report_context, Value::Object(event_object.clone())),
@@ -241,6 +293,23 @@ impl ClaudeProviderState {
                     });
                     return Ok(out);
                 }
+                if block_type == "redacted_thinking" {
+                    if let Some(signature) = block
+                        .get("signature")
+                        .or_else(|| block.get("data"))
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                    {
+                        self.ensure_started(report_context, &mut out);
+                        let (id, model) = self.identity(report_context);
+                        out.push(CanonicalStreamFrame {
+                            id,
+                            model,
+                            event: CanonicalStreamEvent::ReasoningSignature(signature.to_string()),
+                        });
+                    }
+                    return Ok(out);
+                }
                 if block_type == "text" {
                     let Some(text) = block.get("text").and_then(Value::as_str) else {
                         return Ok(out);
@@ -267,7 +336,40 @@ impl ClaudeProviderState {
                     });
                     return Ok(out);
                 }
-                if block_type != "tool_use" {
+                if matches!(
+                    block_type,
+                    "web_search_tool_result"
+                        | "web_fetch_tool_result"
+                        | "code_execution_tool_result"
+                        | "mcp_tool_result"
+                ) {
+                    let tool_use_id = block
+                        .get("tool_use_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let content = block
+                        .get("content")
+                        .map(|value| match value {
+                            Value::String(text) => text.clone(),
+                            other => serde_json::to_string(other).unwrap_or_default(),
+                        })
+                        .unwrap_or_default();
+                    self.ensure_started(report_context, &mut out);
+                    let (id, model) = self.identity(report_context);
+                    out.push(CanonicalStreamFrame {
+                        id,
+                        model,
+                        event: CanonicalStreamEvent::ToolResultDelta {
+                            index,
+                            tool_use_id,
+                            name: Some(block_type.to_string()),
+                            content,
+                        },
+                    });
+                    return Ok(out);
+                }
+                if !matches!(block_type, "tool_use" | "server_tool_use" | "mcp_tool_use") {
                     out.push(
                         self.unknown_frame(report_context, Value::Object(event_object.clone())),
                     );

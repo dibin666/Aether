@@ -277,6 +277,132 @@ impl OpenAIChatProviderState {
             } else if delta.contains_key("content") {
                 recognized_delta = true;
             }
+            if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
+                recognized_delta = true;
+                if !refusal.is_empty() {
+                    self.ensure_started(report_context, &mut out);
+                    if !self.terminal_only {
+                        let (id, model) = self.identity(report_context);
+                        out.push(CanonicalStreamFrame {
+                            id,
+                            model,
+                            event: CanonicalStreamEvent::TextDelta(refusal.to_string()),
+                        });
+                    }
+                }
+            } else if delta.contains_key("refusal") {
+                recognized_delta = true;
+            }
+            if let Some(annotations) = delta.get("annotations").and_then(Value::as_array) {
+                recognized_delta = true;
+                if !annotations.is_empty() {
+                    self.ensure_started(report_context, &mut out);
+                    if !self.terminal_only {
+                        let (id, model) = self.identity(report_context);
+                        out.push(CanonicalStreamFrame {
+                            id,
+                            model,
+                            event: CanonicalStreamEvent::Citations(annotations.clone()),
+                        });
+                    }
+                }
+            }
+            if let Some(audio) = delta.get("audio").and_then(Value::as_object) {
+                recognized_delta = true;
+                if !self.terminal_only {
+                    if let Some(transcript) = audio
+                        .get("transcript")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                    {
+                        self.ensure_started(report_context, &mut out);
+                        let (id, model) = self.identity(report_context);
+                        out.push(CanonicalStreamFrame {
+                            id,
+                            model,
+                            event: CanonicalStreamEvent::TextDelta(transcript.to_string()),
+                        });
+                    } else if let Some(data) = audio
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                    {
+                        let format = audio
+                            .get("format")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pcm16")
+                            .to_string();
+                        self.ensure_started(report_context, &mut out);
+                        let (id, model) = self.identity(report_context);
+                        out.push(CanonicalStreamFrame {
+                            id,
+                            model,
+                            event: CanonicalStreamEvent::ContentPart(CanonicalContentPart::Audio {
+                                data: data.to_string(),
+                                format,
+                            }),
+                        });
+                    }
+                }
+            }
+            if let Some(function_call) = delta.get("function_call").and_then(Value::as_object) {
+                recognized_delta = true;
+                self.ensure_started(report_context, &mut out);
+                if !self.terminal_only {
+                    let (id, model) = self.identity(report_context);
+                    let state = self.tool_calls.entry(0).or_default();
+                    if state.id.is_none() {
+                        state.id = Some(build_generated_tool_call_id(0));
+                    }
+                    if let Some(name) = function_call.get("name").and_then(Value::as_str) {
+                        state.name = Some(name.to_string());
+                    }
+                    let arguments = function_call
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .filter(|arguments| !arguments.is_empty());
+                    if !state.started_emitted {
+                        if let Some(arguments) = arguments {
+                            state.pending_arguments.push_str(arguments);
+                        }
+                        if let (Some(call_id), Some(name)) = (state.id.clone(), state.name.clone())
+                        {
+                            out.push(CanonicalStreamFrame {
+                                id: id.clone(),
+                                model: model.clone(),
+                                event: CanonicalStreamEvent::ToolCallStart {
+                                    index: 0,
+                                    call_id,
+                                    name,
+                                },
+                            });
+                            state.started_emitted = true;
+                            if !state.pending_arguments.is_empty() {
+                                out.push(CanonicalStreamFrame {
+                                    id: id.clone(),
+                                    model: model.clone(),
+                                    event: CanonicalStreamEvent::ToolCallArgumentsDelta {
+                                        index: 0,
+                                        arguments: std::mem::take(&mut state.pending_arguments),
+                                    },
+                                });
+                            }
+                        }
+                    } else if let Some(arguments) = arguments {
+                        out.push(CanonicalStreamFrame {
+                            id,
+                            model,
+                            event: CanonicalStreamEvent::ToolCallArgumentsDelta {
+                                index: 0,
+                                arguments: arguments.to_string(),
+                            },
+                        });
+                    }
+                }
+            }
+            if choice_object.contains_key("logprobs") {
+                recognized_delta = true;
+            }
             if delta.contains_key("reasoning_content")
                 || delta.contains_key("reasoning_details")
                 || delta.contains_key("reasoning")
@@ -331,14 +457,17 @@ impl OpenAIChatProviderState {
                             state.id = Some(call_id.to_string());
                         }
                         let mut arguments = None;
-                        if let Some(function) =
-                            tool_call_object.get("function").and_then(Value::as_object)
+                        if let Some(function) = tool_call_object
+                            .get("function")
+                            .or_else(|| tool_call_object.get("custom"))
+                            .and_then(Value::as_object)
                         {
                             if let Some(name) = function.get("name").and_then(Value::as_str) {
                                 state.name = Some(name.to_string());
                             }
                             arguments = function
                                 .get("arguments")
+                                .or_else(|| function.get("input"))
                                 .and_then(Value::as_str)
                                 .filter(|arguments| !arguments.is_empty());
                         }

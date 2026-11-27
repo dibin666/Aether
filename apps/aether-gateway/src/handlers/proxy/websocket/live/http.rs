@@ -116,9 +116,9 @@ async fn handle_live_http(
         return audited_local_live_error(
             &mut call_audit,
             request_context,
-            StatusCode::NOT_IMPLEMENTED,
-            "Codex Live is unavailable for finite-balance keys until Frameless usage settlement is supported",
-            "finite_balance_unsupported",
+            StatusCode::PAYMENT_REQUIRED,
+            "Insufficient balance for Codex Live",
+            "insufficient_balance",
         );
     }
     let Some(body) = body else {
@@ -1150,7 +1150,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finite_balance_post_live_fails_before_parsing_or_upstream_execution() {
+    async fn finite_balance_post_live_allows_positive_balance_and_rejects_exhausted_balance() {
         let mut decision = GatewayControlDecision::synthetic(
             "/v1/live",
             Some("ai_public".to_string()),
@@ -1182,7 +1182,7 @@ mod tests {
             request_content_type: None,
             host_header: None,
             client_ip: None,
-            control_decision: Some(decision),
+            control_decision: Some(decision.clone()),
         };
         let (parts, _) = http::Request::builder()
             .method(http::Method::POST)
@@ -1199,10 +1199,25 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("Live HTTP route must produce a local rejection");
-        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert!(String::from_utf8_lossy(body.as_ref()).contains("finite-balance"));
+        .expect("Live HTTP route must advance to body validation when balance is positive");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        decision.auth_context.as_mut().unwrap().balance_remaining = Some(0.0);
+        let exhausted_context = GatewayPublicRequestContext {
+            control_decision: Some(decision),
+            ..request_context
+        };
+        let exhausted = maybe_handle_live_http(
+            &AppState::new().expect("gateway state should build"),
+            &exhausted_context,
+            &parts,
+            None,
+            &"127.0.0.1:65000".parse().unwrap(),
+        )
+        .await
+        .unwrap()
+        .expect("exhausted balance should return 402");
+        assert_eq!(exhausted.status(), StatusCode::PAYMENT_REQUIRED);
     }
 
     #[tokio::test]

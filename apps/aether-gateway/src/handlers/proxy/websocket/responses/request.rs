@@ -442,7 +442,7 @@ pub(super) fn validate_response_create_stream_id_support(
     if validated_named_stream_id(event).is_none() {
         return Err("invalid_response_create_stream_id");
     }
-    Err("responses_websocket_named_stream_unsupported")
+    Ok(())
 }
 
 pub(super) fn changed_followup_response_create_model(
@@ -1102,7 +1102,7 @@ mod tests {
     }
 
     #[test]
-    fn named_streams_fail_closed_until_lane_multiplexing_is_implemented() {
+    fn named_streams_validate_bounded_lane_identifiers() {
         assert!(validate_response_create_stream_id_support(&json!({})).is_ok());
         for stream_id in [
             json!(null),
@@ -1118,7 +1118,7 @@ mod tests {
         }
         assert_eq!(
             validate_response_create_stream_id_support(&json!({"stream_id": "main-lane_1.test"})),
-            Err("responses_websocket_named_stream_unsupported")
+            Ok(())
         );
         assert_eq!(
             validated_named_stream_id(&json!({"stream_id": "main-lane_1.test"})),

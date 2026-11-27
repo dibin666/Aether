@@ -24,10 +24,16 @@ use crate::url::{
     strip_gateway_credential_query_parameters, GATEWAY_CREDENTIAL_QUERY_KEYS,
 };
 use crate::vertex::{
-    build_vertex_api_key_gemini_content_url, build_vertex_api_key_gemini_embedding_url,
-    build_vertex_service_account_gemini_content_url,
-    build_vertex_service_account_gemini_embedding_url, resolve_local_vertex_api_key_query_auth,
-    resolve_local_vertex_service_account_auth_config,
+    build_vertex_api_key_anthropic_url, build_vertex_api_key_fetch_predict_operation_url,
+    build_vertex_api_key_gemini_content_url_with_version,
+    build_vertex_api_key_gemini_interactions_url,
+    build_vertex_api_key_google_model_url_with_version, build_vertex_service_account_anthropic_url,
+    build_vertex_service_account_fetch_predict_operation_url,
+    build_vertex_service_account_gemini_content_url_with_version,
+    build_vertex_service_account_gemini_interactions_url,
+    build_vertex_service_account_google_model_url_with_version,
+    build_vertex_service_account_openai_compat_url, resolve_local_vertex_api_key_query_auth,
+    resolve_local_vertex_service_account_auth_config, resolve_vertex_api_version,
 };
 #[derive(Clone, Copy)]
 pub struct TransportRequestUrlParams<'a> {
@@ -58,7 +64,12 @@ pub fn build_transport_request_url(
     transport: &GatewayProviderTransportSnapshot,
     params: TransportRequestUrlParams<'_>,
 ) -> Option<String> {
-    build_transport_request_url_inner(transport, params, false)
+    let doubao_multimodal = doubao_embedding_request_is_multimodal(
+        params.provider_api_format,
+        params.mapped_model,
+        None,
+    );
+    build_transport_request_url_inner(transport, params, false, doubao_multimodal)
 }
 
 pub fn build_transport_request_url_for_request_body(
@@ -68,7 +79,34 @@ pub fn build_transport_request_url_for_request_body(
 ) -> Option<String> {
     let gemini_embedding_batch =
         gemini_embedding_request_body_uses_batch(params.provider_api_format, provider_request_body);
-    build_transport_request_url_inner(transport, params, gemini_embedding_batch)
+    let doubao_multimodal = doubao_embedding_request_is_multimodal(
+        params.provider_api_format,
+        params.mapped_model,
+        provider_request_body,
+    );
+    build_transport_request_url_inner(transport, params, gemini_embedding_batch, doubao_multimodal)
+}
+
+fn doubao_embedding_request_is_multimodal(
+    provider_api_format: &str,
+    mapped_model: Option<&str>,
+    provider_request_body: Option<&Value>,
+) -> bool {
+    if aether_ai_formats::normalize_api_format_alias(provider_api_format) != "doubao:embedding" {
+        return false;
+    }
+    mapped_model.is_some_and(|model| model.to_ascii_lowercase().contains("vision"))
+        || provider_request_body
+            .and_then(|body| body.get("input"))
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.is_object()
+                        && (item.get("type").is_some()
+                            || item.get("image_url").is_some()
+                            || item.get("video_url").is_some())
+                })
+            })
 }
 
 pub fn gemini_embedding_request_body_uses_batch(
@@ -86,6 +124,7 @@ fn build_transport_request_url_inner(
     transport: &GatewayProviderTransportSnapshot,
     params: TransportRequestUrlParams<'_>,
     gemini_embedding_batch: bool,
+    doubao_multimodal: bool,
 ) -> Option<String> {
     let provider_api_format = params.provider_api_format.trim().to_ascii_lowercase();
     let normalized_provider_api_format =
@@ -220,7 +259,15 @@ fn build_transport_request_url_inner(
             url = build_claude_messages_url(&url, None);
         }
         let url = if normalized_provider_api_format == "openai:realtime" {
-            replace_realtime_model_query(url, params.mapped_model?)?
+            if let Some(mapped_model) = params
+                .mapped_model
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                replace_realtime_model_query(url, mapped_model)?
+            } else {
+                url
+            }
         } else {
             url
         };
@@ -262,7 +309,17 @@ fn build_transport_request_url_inner(
             params.request_query,
             GATEWAY_CREDENTIAL_QUERY_KEYS,
         )
-        .and_then(|url| replace_realtime_model_query(url, params.mapped_model?)),
+        .and_then(|url| {
+            if let Some(mapped_model) = params
+                .mapped_model
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                replace_realtime_model_query(url, mapped_model)
+            } else {
+                Some(url)
+            }
+        }),
         "codex:live" => build_passthrough_path_url(
             request_base_url,
             "/live",
@@ -306,7 +363,16 @@ fn build_transport_request_url_inner(
             build_passthrough_path_url(request_base_url, "/v1/systemone", params.request_query, &[])
         }
         "doubao:embedding" => {
-            build_passthrough_path_url(request_base_url, "/embeddings", params.request_query, &[])
+            let path = if doubao_multimodal {
+                if request_base_url.trim_end_matches('/').contains("/api/v3") {
+                    "/embeddings/multimodal"
+                } else {
+                    "/api/v3/embeddings/multimodal"
+                }
+            } else {
+                "/embeddings"
+            };
+            build_passthrough_path_url(request_base_url, path, params.request_query, &[])
         }
         _ => None,
     }?;
@@ -471,6 +537,11 @@ fn build_transport_hook_url(
 
     let normalized_provider_api_format =
         aether_ai_formats::normalize_api_format_alias(params.provider_api_format);
+    let vertex_api_version = resolve_vertex_api_version(
+        transport.endpoint.config.as_ref(),
+        &transport.endpoint.base_url,
+        params.request_query,
+    );
     match normalized_provider_api_format.as_str() {
         "gemini:generate_content" => {
             if is_gemini_cli_provider_transport(transport) {
@@ -490,34 +561,100 @@ fn build_transport_hook_url(
                 );
             }
             if let Some(auth) = resolve_local_vertex_api_key_query_auth(transport) {
-                return build_vertex_api_key_gemini_content_url(
+                return build_vertex_api_key_gemini_content_url_with_version(
                     params.mapped_model?,
                     params.upstream_is_stream,
                     &auth.value,
+                    vertex_api_version,
                     params.request_query,
                 );
             }
             if let Some(auth_config) = resolve_local_vertex_service_account_auth_config(transport) {
-                return build_vertex_service_account_gemini_content_url(
+                return build_vertex_service_account_gemini_content_url_with_version(
                     params.mapped_model?,
                     params.upstream_is_stream,
                     &auth_config,
+                    vertex_api_version,
                     params.request_query,
                 );
             }
         }
         "gemini:embedding" => {
             if let Some(auth) = resolve_local_vertex_api_key_query_auth(transport) {
-                return build_vertex_api_key_gemini_embedding_url(
+                return build_vertex_api_key_google_model_url_with_version(
                     params.mapped_model?,
+                    "predict",
+                    false,
                     &auth.value,
+                    vertex_api_version,
                     params.request_query,
                 );
             }
             if let Some(auth_config) = resolve_local_vertex_service_account_auth_config(transport) {
-                return build_vertex_service_account_gemini_embedding_url(
+                return build_vertex_service_account_google_model_url_with_version(
                     params.mapped_model?,
+                    "predict",
+                    false,
                     &auth_config,
+                    vertex_api_version,
+                    params.request_query,
+                );
+            }
+        }
+        "gemini:interactions" | "gemini:decisions" => {
+            if let Some(auth) = resolve_local_vertex_api_key_query_auth(transport) {
+                return build_vertex_api_key_gemini_interactions_url(
+                    &auth.value,
+                    vertex_api_version,
+                    params.request_query,
+                );
+            }
+            if let Some(auth_config) = resolve_local_vertex_service_account_auth_config(transport) {
+                return build_vertex_service_account_gemini_interactions_url(
+                    &auth_config,
+                    vertex_api_version,
+                    params.request_query,
+                );
+            }
+        }
+        "claude:messages" if crate::vertex::is_vertex_transport_context(transport) => {
+            if let Some(auth_config) = resolve_local_vertex_service_account_auth_config(transport) {
+                return build_vertex_service_account_anthropic_url(
+                    params.mapped_model?,
+                    params.upstream_is_stream,
+                    &auth_config,
+                    vertex_api_version,
+                    params.request_query,
+                );
+            }
+            if let Some(auth) = resolve_local_vertex_api_key_query_auth(transport) {
+                return build_vertex_api_key_anthropic_url(
+                    params.mapped_model?,
+                    params.upstream_is_stream,
+                    &auth.value,
+                    vertex_api_version,
+                    params.request_query,
+                );
+            }
+        }
+        "openai:chat" if crate::vertex::is_vertex_transport_context(transport) => {
+            if let Some(auth_config) = resolve_local_vertex_service_account_auth_config(transport) {
+                return build_vertex_service_account_openai_compat_url(
+                    &transport.endpoint.base_url,
+                    "/chat/completions",
+                    &auth_config,
+                    vertex_api_version,
+                    params.request_query,
+                );
+            }
+        }
+        "openai:embedding" if crate::vertex::is_vertex_transport_context(transport) => {
+            if let Some(auth_config) = resolve_local_vertex_service_account_auth_config(transport) {
+                return build_vertex_service_account_openai_compat_url(
+                    &transport.endpoint.base_url,
+                    "/embeddings",
+                    &auth_config,
+                    vertex_api_version,
                     params.request_query,
                 );
             }
@@ -608,6 +745,24 @@ pub fn transport_supports_api_operation(
     provider_api_format: &str,
     operation: Option<ApiOperation>,
 ) -> bool {
+    if operation == Some(ApiOperation::ResourcePassthrough) {
+        let normalized = aether_ai_formats::normalize_api_format_alias(provider_api_format);
+        if normalized == "claude:messages" {
+            return !crate::kiro::is_kiro_provider_transport(transport)
+                && !crate::grok::is_grok_provider_transport(transport);
+        }
+        if normalized.starts_with("openai:") {
+            return !crate::kiro::is_kiro_provider_transport(transport)
+                && !crate::grok::is_grok_provider_transport(transport)
+                && !is_antigravity_provider_transport(transport)
+                && !is_gemini_cli_provider_transport(transport);
+        }
+        if normalized.starts_with("gemini:") {
+            return !is_antigravity_provider_transport(transport)
+                && !is_gemini_cli_provider_transport(transport);
+        }
+        return false;
+    }
     if operation == Some(ApiOperation::OpenAiMemoriesSummarize) {
         return aether_ai_formats::normalize_api_format_alias(provider_api_format)
             == "openai:responses"
@@ -624,6 +779,208 @@ pub fn transport_supports_api_operation(
     }
 
     anthropic_count_tokens_supported(transport)
+}
+
+pub fn build_same_format_resource_upstream_url(
+    transport: &GatewayProviderTransportSnapshot,
+    request_path: &str,
+    params: TransportRequestUrlParams<'_>,
+) -> Option<String> {
+    let provider_api_format = params.provider_api_format.trim().to_ascii_lowercase();
+    let normalized_provider_api_format =
+        aether_ai_formats::normalize_api_format_alias(&provider_api_format);
+    if !transport_supports_api_operation(
+        transport,
+        normalized_provider_api_format.as_str(),
+        params.api_operation,
+    ) {
+        return None;
+    }
+
+    let request_query = if normalized_provider_api_format.starts_with("gemini:")
+        || normalized_provider_api_format == "claude:messages"
+        || matches!(
+            normalized_provider_api_format.as_str(),
+            "openai:realtime" | "codex:live"
+        ) {
+        strip_gateway_credential_query_parameters(params.request_query)
+    } else {
+        params.request_query.map(ToOwned::to_owned)
+    };
+    let blocked_keys = if normalized_provider_api_format.starts_with("gemini:")
+        || normalized_provider_api_format == "claude:messages"
+        || matches!(
+            normalized_provider_api_format.as_str(),
+            "openai:realtime" | "codex:live"
+        ) {
+        GATEWAY_CREDENTIAL_QUERY_KEYS
+    } else {
+        &[][..]
+    };
+
+    let mut expanded_path = request_path.trim().to_string();
+    if let Some(mapped_model) = params
+        .mapped_model
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if expanded_path.contains("{model}") {
+            expanded_path =
+                expanded_path.replace("{model}", &encode_url_path_segment(mapped_model));
+        } else if let Some(prefix_idx) = expanded_path.find("/models/") {
+            let after_models = &expanded_path[prefix_idx + "/models/".len()..];
+            let suffix_start = after_models
+                .find([':', '/'])
+                .map(|idx| prefix_idx + "/models/".len() + idx)
+                .unwrap_or(expanded_path.len());
+            let mut next = String::with_capacity(expanded_path.len() + mapped_model.len());
+            next.push_str(&expanded_path[..prefix_idx + "/models/".len()]);
+            next.push_str(&encode_url_path_segment(mapped_model));
+            next.push_str(&expanded_path[suffix_start..]);
+            expanded_path = next;
+        }
+    }
+
+    let xai_base =
+        crate::xai::resolved_xai_upstream_base_url(transport, &normalized_provider_api_format);
+    let mut base_url = xai_base
+        .as_deref()
+        .unwrap_or(transport.endpoint.base_url.as_str())
+        .trim()
+        .trim_end_matches('/');
+    if normalized_provider_api_format == "claude:messages" {
+        if let Some(stripped) = base_url.strip_suffix("/messages") {
+            base_url = stripped;
+        }
+    } else if normalized_provider_api_format == "openai:responses" {
+        if let Some(stripped) = base_url.strip_suffix("/responses") {
+            base_url = stripped;
+        }
+    } else if normalized_provider_api_format == "openai:chat" {
+        if let Some(stripped) = base_url.strip_suffix("/chat/completions") {
+            base_url = stripped;
+        }
+    } else if normalized_provider_api_format == "openai:realtime" {
+        if let Some(stripped) = base_url.strip_suffix("/realtime") {
+            base_url = stripped;
+        }
+    } else if normalized_provider_api_format == "openai:image" {
+        if let Some(stripped) = base_url
+            .strip_suffix("/images/generations")
+            .or_else(|| base_url.strip_suffix("/images/edits"))
+            .or_else(|| base_url.strip_suffix("/images/variations"))
+        {
+            base_url = stripped;
+        }
+    } else if normalized_provider_api_format == "openai:transcription" {
+        if let Some(stripped) = base_url
+            .strip_suffix("/audio/transcriptions")
+            .or_else(|| base_url.strip_suffix("/audio/translations"))
+            .or_else(|| base_url.strip_suffix("/audio/speech"))
+        {
+            base_url = stripped;
+        }
+    } else if normalized_provider_api_format == "openai:video" {
+        if let Some(stripped) = base_url.strip_suffix("/videos") {
+            base_url = stripped;
+        }
+    } else if normalized_provider_api_format == "gemini:interactions" {
+        if let Some(stripped) = base_url.strip_suffix("/interactions") {
+            base_url = stripped;
+        }
+    }
+    if crate::vertex::is_vertex_transport_context(transport) {
+        let vertex_api_version = resolve_vertex_api_version(
+            transport.endpoint.config.as_ref(),
+            &transport.endpoint.base_url,
+            request_query.as_deref(),
+        );
+        if normalized_provider_api_format == "gemini:video"
+            && expanded_path.ends_with(":fetchPredictOperation")
+        {
+            let model = params
+                .mapped_model
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    expanded_path
+                        .split("/models/")
+                        .nth(1)
+                        .and_then(|tail| tail.strip_suffix(":fetchPredictOperation"))
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                })?;
+            let vertex_url = if let Some(auth) = resolve_local_vertex_api_key_query_auth(transport)
+            {
+                build_vertex_api_key_fetch_predict_operation_url(
+                    model,
+                    &auth.value,
+                    vertex_api_version,
+                    request_query.as_deref(),
+                )
+            } else if let Some(auth_config) =
+                resolve_local_vertex_service_account_auth_config(transport)
+            {
+                build_vertex_service_account_fetch_predict_operation_url(
+                    model,
+                    &auth_config,
+                    vertex_api_version,
+                    request_query.as_deref(),
+                )
+            } else {
+                None
+            };
+            if let Some(url) = vertex_url {
+                return Some(url);
+            }
+        }
+        if normalized_provider_api_format == "gemini:interactions" {
+            let base_interactions_url =
+                if let Some(auth) = resolve_local_vertex_api_key_query_auth(transport) {
+                    build_vertex_api_key_gemini_interactions_url(
+                        &auth.value,
+                        vertex_api_version,
+                        request_query.as_deref(),
+                    )
+                } else if let Some(auth_config) =
+                    resolve_local_vertex_service_account_auth_config(transport)
+                {
+                    build_vertex_service_account_gemini_interactions_url(
+                        &auth_config,
+                        vertex_api_version,
+                        request_query.as_deref(),
+                    )
+                } else {
+                    None
+                };
+            if let Some(mut url) = base_interactions_url {
+                let (path_only, _) = expanded_path
+                    .split_once('?')
+                    .unwrap_or((expanded_path.as_str(), ""));
+                if let Some((_, sub_path)) = path_only.split_once("/interactions") {
+                    if !sub_path.is_empty() {
+                        if let Some((before_q, after_q)) = url.split_once('?') {
+                            url = format!("{before_q}{sub_path}?{after_q}");
+                        } else {
+                            url.push_str(sub_path);
+                        }
+                    }
+                }
+                return Some(url);
+            }
+        }
+    }
+    let url = build_passthrough_path_url(
+        base_url,
+        expanded_path.as_str(),
+        request_query.as_deref(),
+        blocked_keys,
+    )?;
+    Some(maybe_add_gemini_stream_alt_sse(
+        url,
+        &provider_api_format,
+        params.upstream_is_stream,
+    ))
 }
 
 fn anthropic_count_tokens_supported(transport: &GatewayProviderTransportSnapshot) -> bool {
@@ -714,7 +1071,12 @@ fn build_provider_rerank_v1_url(upstream_base_url: &str, query: Option<&str>) ->
 }
 
 fn build_gemini_interactions_url(upstream_base_url: &str, query: Option<&str>) -> Option<String> {
-    build_passthrough_path_url(upstream_base_url, "/v1/interactions", query, &["key"])
+    let trimmed = upstream_base_url.trim().trim_end_matches('/');
+    let base = trimmed
+        .strip_suffix("/v1beta")
+        .or_else(|| trimmed.strip_suffix("/v1"))
+        .unwrap_or(trimmed);
+    build_passthrough_path_url(base, "/v1beta/interactions", query, &["key"])
 }
 
 fn build_gemini_decisions_url(upstream_base_url: &str, query: Option<&str>) -> Option<String> {
@@ -753,9 +1115,11 @@ fn build_gemini_embedding_url(
         "embedContent"
     };
     let encoded_model = encode_url_path_segment(trimmed_model);
-    let path = if trimmed_base_url.ends_with("/v1beta") {
+    let path = if trimmed_base_url.ends_with("/v1beta") || trimmed_base_url.ends_with("/v1") {
         format!("/models/{encoded_model}:{action}")
-    } else if trimmed_base_url.contains("/v1beta/models/") {
+    } else if trimmed_base_url.contains("/v1beta/models/")
+        || trimmed_base_url.contains("/v1/models/")
+    {
         format!(":{action}")
     } else {
         format!("/v1beta/models/{encoded_model}:{action}")
@@ -2057,7 +2421,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_interactions_request_url_uses_stable_v1_endpoint() {
+    fn gemini_interactions_request_url_uses_v1beta_endpoint() {
         let gemini = sample_transport(
             "gemini",
             "gemini:interactions",
@@ -2084,7 +2448,7 @@ mod tests {
                 },
             )
             .as_deref(),
-            Some("https://generativelanguage.googleapis.com/v1/interactions?trace=1")
+            Some("https://generativelanguage.googleapis.com/v1beta/interactions?trace=1")
         );
         assert_eq!(
             build_transport_request_url(
@@ -2099,7 +2463,7 @@ mod tests {
                 },
             )
             .as_deref(),
-            Some("https://generativelanguage.googleapis.com/v1/interactions?trace=2")
+            Some("https://generativelanguage.googleapis.com/v1beta/interactions?trace=2")
         );
     }
 
@@ -2235,7 +2599,7 @@ mod tests {
                 },
             )
             .as_deref(),
-            Some("https://daily-cloudcode-pa.googleapis.com/v1/interactions")
+            Some("https://daily-cloudcode-pa.googleapis.com/v1beta/interactions")
         );
     }
 

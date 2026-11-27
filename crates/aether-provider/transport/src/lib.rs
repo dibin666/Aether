@@ -56,7 +56,13 @@ pub use anthropic_compat::{
     resolve_anthropic_compatibility_profile, validate_anthropic_compatibility_profile_config,
     AnthropicCompatibilityProfile, AnthropicCompatibilityProfileConfigError,
 };
-pub use auth::{build_passthrough_headers, ensure_upstream_auth_header};
+pub use auth::{
+    anthropic_version_uses_2026_10_21, build_passthrough_headers,
+    claude_model_forbids_sampling_params, ensure_upstream_auth_header,
+    sanitize_claude_request_body_for_anthropic_version,
+    sanitize_claude_request_body_for_version_str, ANTHROPIC_VERSION_2026_10_21,
+    DEFAULT_ANTHROPIC_VERSION,
+};
 pub use auth_config::apply_local_auth_config_header_overrides;
 pub use cache::{provider_transport_snapshot_looks_refreshed, ProviderTransportSnapshotCacheKey};
 pub use codex_fingerprint::{
@@ -143,22 +149,24 @@ pub use request_body::{
 pub use request_url::{
     build_cross_format_openai_chat_upstream_url, build_cross_format_openai_responses_upstream_url,
     build_kiro_cross_format_upstream_url, build_local_openai_chat_upstream_url,
-    build_local_openai_responses_upstream_url, build_transport_request_url,
-    build_transport_request_url_for_request_body, gemini_embedding_request_body_uses_batch,
-    transport_supports_api_operation, TransportRequestUrlParams,
+    build_local_openai_responses_upstream_url, build_same_format_resource_upstream_url,
+    build_transport_request_url, build_transport_request_url_for_request_body,
+    gemini_embedding_request_body_uses_batch, transport_supports_api_operation,
+    TransportRequestUrlParams,
 };
 pub use rules::{
     apply_local_body_rules, apply_local_body_rules_with_request_headers, apply_local_header_rules,
-    apply_local_header_rules_with_request_headers, body_rules_are_locally_supported,
-    body_rules_handle_path, body_rules_have_enabled_rules, header_rules_are_locally_supported,
-    header_rules_have_enabled_rules,
+    apply_local_header_rules_with_request_headers, body_rules_apply_to_non_json_upload,
+    body_rules_are_locally_supported, body_rules_handle_path, body_rules_have_enabled_rules,
+    header_rules_are_locally_supported, header_rules_have_enabled_rules,
 };
 pub use same_format_provider::{
     build_same_format_provider_headers, build_same_format_provider_request_body,
     build_same_format_provider_request_body_for_operation,
     build_same_format_provider_request_body_with_compatibility_report,
     build_same_format_provider_request_body_with_compatibility_report_and_reasoning_replay_policy,
-    build_same_format_provider_upstream_url, classify_same_format_provider_request_behavior,
+    build_same_format_provider_resource_upstream_url, build_same_format_provider_upstream_url,
+    classify_same_format_provider_request_behavior,
     classify_same_format_provider_request_behavior_for_operation,
     enforce_same_format_provider_api_operation_body_policy,
     resolve_same_format_provider_direct_auth, same_format_provider_transport_supported,

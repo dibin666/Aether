@@ -7,8 +7,9 @@ use aether_data_contracts::repository::provider_catalog::ProviderCatalogKeyRunti
 use aether_provider_pool::grok_quota_window_key_for_model;
 use aether_usage_runtime::{
     decode_internal_report_body_base64, extract_gemini_file_mapping_entries,
-    gemini_file_mapping_cache_key, normalize_gemini_file_name, report_request_id,
-    GatewayStreamReportRequest, GatewaySyncReportRequest, GEMINI_FILE_MAPPING_TTL_SECONDS,
+    extract_sync_report_body_json, gemini_file_mapping_cache_key, normalize_gemini_file_name,
+    report_request_id, GatewayStreamReportRequest, GatewaySyncReportRequest,
+    GEMINI_FILE_MAPPING_TTL_SECONDS,
 };
 use regex::Regex;
 use serde_json::{json, Value};
@@ -740,6 +741,7 @@ async fn apply_local_gemini_file_mapping_report_effect(
                 return;
             };
 
+            let response_body_json = extract_sync_report_body_json(payload);
             for entry in extract_gemini_file_mapping_entries(payload) {
                 if let Err(err) = store_local_gemini_file_mapping(
                     state,
@@ -760,6 +762,21 @@ async fn apply_local_gemini_file_mapping_report_effect(
                         error = ?err,
                         "gateway failed to persist gemini file mapping locally"
                     );
+                } else if let Some(full_meta) = response_body_json.as_ref().and_then(|body| {
+                    find_gemini_file_object_for_name(body, entry.file_name.as_str())
+                }) {
+                    if let Ok(serialized) = serde_json::to_string(full_meta) {
+                        let owner_scope = user_id.map(str::trim).unwrap_or("");
+                        let cache_key =
+                            format!("gemini_file_full_meta:{owner_scope}:{}", entry.file_name);
+                        let _ = state
+                            .cache_set_string_with_ttl(
+                                &cache_key,
+                                &serialized,
+                                GEMINI_FILE_MAPPING_TTL_SECONDS,
+                            )
+                            .await;
+                    }
                 }
             }
         }
@@ -810,6 +827,36 @@ async fn apply_local_gemini_file_mapping_report_effect(
         }
         _ => {}
     }
+}
+
+fn find_gemini_file_object_for_name<'a>(
+    body: &'a Value,
+    expected_file_name: &str,
+) -> Option<&'a Value> {
+    let matches_name = |obj: &serde_json::Map<String, Value>| {
+        obj.get("name")
+            .and_then(Value::as_str)
+            .and_then(normalize_gemini_file_name)
+            .is_some_and(|name| name == expected_file_name)
+    };
+    if let Some(obj) = body.as_object() {
+        if matches_name(obj) {
+            return Some(body);
+        }
+        if let Some(file_val) = obj.get("file") {
+            if file_val.as_object().is_some_and(matches_name) {
+                return Some(file_val);
+            }
+        }
+        if let Some(files) = obj.get("files").and_then(Value::as_array) {
+            for item in files {
+                if item.as_object().is_some_and(matches_name) {
+                    return Some(item);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub(crate) async fn store_local_gemini_file_mapping(

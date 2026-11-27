@@ -34,6 +34,8 @@ pub(super) struct LocalVideoCreateCandidatePayloadParts {
     pub(super) mapped_model: String,
     pub(super) provider_request_headers: BTreeMap<String, String>,
     pub(super) provider_request_body: Value,
+    pub(super) provider_request_body_base64: Option<String>,
+    pub(super) content_type: Option<String>,
     pub(super) upstream_url: String,
 }
 
@@ -41,6 +43,7 @@ pub(super) async fn resolve_local_video_create_candidate_payload_parts(
     state: &AppState,
     parts: &http::request::Parts,
     body_json: &serde_json::Value,
+    body_base64: Option<&str>,
     trace_id: &str,
     input: &LocalVideoCreateDecisionInput,
     attempt: &LocalVideoCreateCandidateAttempt,
@@ -173,24 +176,103 @@ pub(super) async fn resolve_local_video_create_candidate_payload_parts(
         .await;
         return Ok(None);
     };
-    if transport.provider.provider_type.eq_ignore_ascii_case("xai")
-        && !is_native_video_request(&transport.provider.provider_type, parts.uri.path())
-    {
-        provider_request_body =
-            convert_openai_video_request(&provider_request_body).map_err(|message| {
-                GatewayError::Client {
-                    status: http::StatusCode::BAD_REQUEST,
-                    message: message.to_string(),
+    let raw_content_type = effective_headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let is_multipart_upload = body_base64.is_some_and(|value| !value.trim().is_empty())
+        && raw_content_type
+            .is_some_and(|value| value.to_ascii_lowercase().contains("multipart/form-data"));
+    let is_xai = transport.provider.provider_type.eq_ignore_ascii_case("xai");
+
+    let (provider_request_body_base64, resolved_content_type) =
+        if is_xai {
+            if !is_native_video_request(&transport.provider.provider_type, parts.uri.path()) {
+                provider_request_body = convert_openai_video_request(&provider_request_body)
+                    .map_err(|message| GatewayError::Client {
+                        status: http::StatusCode::BAD_REQUEST,
+                        message: message.to_string(),
+                    })?;
+            } else if is_multipart_upload {
+                if let Some(image_url) = provider_request_body
+                    .get("input_reference")
+                    .and_then(|value| value.get("image_url"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                {
+                    if let Some(object) = provider_request_body.as_object_mut() {
+                        object.remove("input_reference");
+                        object.insert("image".to_string(), serde_json::json!({ "url": image_url }));
+                    }
                 }
-            })?;
-    }
+            }
+            (
+                None,
+                if is_multipart_upload {
+                    Some("application/json".to_string())
+                } else {
+                    raw_content_type.map(ToOwned::to_owned)
+                },
+            )
+        } else if provider_family == ProviderVideoCreateFamily::OpenAi && is_multipart_upload {
+            if crate::ai_serving::transport::body_rules_apply_to_non_json_upload(
+                transport.endpoint.body_rules.as_ref(),
+                Some(effective_headers),
+                raw_content_type,
+                body_base64,
+            ) {
+                mark_skipped_local_video_candidate_with_failure_diagnostic(
+                    state,
+                    input,
+                    trace_id,
+                    candidate,
+                    attempt.candidate_index,
+                    &attempt.candidate_id,
+                    "transport_body_rules_unsupported_for_binary_upload",
+                    CandidateFailureDiagnostic::body_rules_unsupported_for_binary_upload(
+                        spec_metadata.api_format,
+                        spec_metadata.api_format,
+                        "video_create_multipart",
+                    ),
+                )
+                .await;
+                return Ok(None);
+            }
+            use base64::Engine as _;
+            let upload_content_type = raw_content_type.unwrap_or("multipart/form-data");
+            let raw_b64 = body_base64.unwrap_or_default().trim();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(raw_b64)
+                .map_err(|_| GatewayError::Client {
+                    status: http::StatusCode::BAD_REQUEST,
+                    message: "invalid multipart video request body".to_string(),
+                })?;
+            let rewritten = if mapped_model.trim().is_empty() {
+                decoded
+            } else {
+                crate::ai_serving::replace_multipart_text_field(
+                    upload_content_type,
+                    &decoded,
+                    "model",
+                    mapped_model.as_str(),
+                )
+                .unwrap_or(decoded)
+            };
+            (
+                Some(base64::engine::general_purpose::STANDARD.encode(rewritten)),
+                Some(upload_content_type.to_string()),
+            )
+        } else {
+            (None, raw_content_type.map(ToOwned::to_owned))
+        };
     apply_xai_upstream_payload_edits(
         &mut provider_request_body,
         transport.provider.provider_type.as_str(),
         spec_metadata.api_format,
     );
 
-    let Some(provider_request_headers) =
+    let Some(mut provider_request_headers) =
         build_video_create_headers(ProviderVideoCreateHeadersInput {
             transport,
             headers: effective_headers,
@@ -218,6 +300,9 @@ pub(super) async fn resolve_local_video_create_candidate_payload_parts(
         .await;
         return Ok(None);
     };
+    if is_xai && is_multipart_upload {
+        provider_request_headers.insert("content-type".to_string(), "application/json".to_string());
+    }
 
     Ok(Some(LocalVideoCreateCandidatePayloadParts {
         transport: Arc::clone(transport),
@@ -226,6 +311,8 @@ pub(super) async fn resolve_local_video_create_candidate_payload_parts(
         mapped_model,
         provider_request_headers,
         provider_request_body,
+        provider_request_body_base64,
+        content_type: resolved_content_type,
         upstream_url,
     }))
 }

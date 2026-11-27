@@ -37,9 +37,9 @@ use super::turn::{
 };
 use super::turn_state::LogicalTurn;
 use super::upstream::{
-    bind_responses_upstream, decision_bound_upstream_change_fields, decision_reuses_bound_upstream,
-    send_responses_websocket_upstream_message, ResponsesWebSocketUpstreamBindError,
-    ResponsesWebSocketUpstreamSendError,
+    bind_responses_upstream, close_bound_upstream, decision_bound_upstream_change_fields,
+    decision_reuses_bound_upstream, send_responses_websocket_upstream_message,
+    ResponsesWebSocketUpstreamBindError, ResponsesWebSocketUpstreamSendError,
 };
 use crate::ai_serving::ResponsesWebSocketPinnedCandidate;
 use crate::clock::current_unix_secs;
@@ -197,6 +197,67 @@ pub(super) async fn forward_client_message(
     match client_message {
         AxumWsMessage::Text(text) => {
             let text = text.to_string();
+            if let Ok(event) = serde_json::from_str::<Value>(&text) {
+                if event.get("type").and_then(Value::as_str) == Some("response.cancel") {
+                    if let Err(code) = validate_response_create_stream_id_support(&event) {
+                        send_gateway_error_with_stream_id(
+                            client_socket,
+                            code,
+                            "response.cancel.stream_id must be 1-256 ASCII letters, numbers, underscores, hyphens, or periods",
+                            None,
+                        )
+                        .await;
+                        return RelayDisposition::Continue;
+                    }
+                    let cancel_stream_id = validated_named_stream_id(&event).map(str::to_string);
+                    if let Some(response_id) = event.get("response_id") {
+                        if !response_id.is_null()
+                            && response_id
+                                .as_str()
+                                .map(str::trim)
+                                .is_none_or(str::is_empty)
+                        {
+                            send_gateway_error_with_stream_id(
+                                client_socket,
+                                "invalid_response_cancel_response_id",
+                                "response.cancel.response_id must be a non-empty string",
+                                cancel_stream_id.as_deref(),
+                            )
+                            .await;
+                            return RelayDisposition::Continue;
+                        }
+                    }
+                    let Some(upstream) = bound.upstream.as_mut() else {
+                        send_gateway_error_with_stream_id(
+                            client_socket,
+                            "response_cancel_no_active_upstream",
+                            "No active upstream Responses stream to cancel",
+                            cancel_stream_id.as_deref(),
+                        )
+                        .await;
+                        return RelayDisposition::Continue;
+                    };
+                    if let Err(error) =
+                        crate::handlers::proxy::websocket::transport::send_upstream_message(
+                            upstream,
+                            wreq::ws::message::Message::Text(text.into()),
+                        )
+                        .await
+                    {
+                        warn!(
+                            event_name = "responses_websocket_cancel_send_failed",
+                            log_type = "ops",
+                            transport = WEBSOCKET_LOG_TRANSPORT,
+                            websocket = true,
+                            trace_id = %context.trace_id,
+                            error = error.as_str(),
+                            "gateway could not forward response.cancel to upstream"
+                        );
+                        close_bound_upstream(bound).await;
+                    }
+                    return RelayDisposition::Continue;
+                }
+            }
             let mut client_event = match parse_response_create_event(&text) {
                 Ok(event) => event,
                 Err(error) => {
@@ -1323,12 +1384,13 @@ mod tests {
         let named_stream = parse_response_create_event(
             r#"{"type":"response.create","stream_id":"main-lane_1.test"}"#,
         )
-        .expect_err("named streams are not implemented");
+        .expect("named streams should be accepted");
         assert_eq!(
-            named_stream.code,
-            "responses_websocket_named_stream_unsupported"
+            named_stream
+                .get("stream_id")
+                .and_then(|value| value.as_str()),
+            Some("main-lane_1.test")
         );
-        assert_eq!(named_stream.stream_id.as_deref(), Some("main-lane_1.test"));
         for invalid_stream_id in [
             r#"{"type":"response.create","stream_id":null}"#,
             r#"{"type":"response.create","stream_id":""}"#,

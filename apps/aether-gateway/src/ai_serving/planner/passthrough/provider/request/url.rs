@@ -1,4 +1,5 @@
 use crate::ai_serving::transport::{
+    build_same_format_provider_resource_upstream_url as build_same_format_provider_resource_upstream_url_impl,
     build_same_format_provider_upstream_url as build_same_format_provider_upstream_url_impl,
     SameFormatProviderUpstreamUrlParams,
 };
@@ -26,6 +27,30 @@ pub(crate) fn build_same_format_upstream_url(
             kiro_api_region: kiro_auth.map(|auth| auth.auth_config.effective_api_region()),
             api_operation: spec.operation,
             provider_request_body,
+        },
+    )
+}
+
+pub(crate) fn build_same_format_resource_upstream_url(
+    parts: &http::request::Parts,
+    transport: &GatewayProviderTransportSnapshot,
+    mapped_model: &str,
+    provider_api_format: &str,
+    spec: LocalSameFormatProviderSpec,
+    upstream_is_stream: bool,
+    kiro_auth: Option<&crate::ai_serving::transport::kiro::KiroRequestAuth>,
+) -> Option<String> {
+    build_same_format_provider_resource_upstream_url_impl(
+        transport,
+        parts.uri.path(),
+        SameFormatProviderUpstreamUrlParams {
+            provider_api_format,
+            mapped_model,
+            upstream_is_stream,
+            request_query: parts.uri.query(),
+            kiro_api_region: kiro_auth.map(|auth| auth.auth_config.effective_api_region()),
+            api_operation: spec.operation,
+            provider_request_body: None,
         },
     )
 }

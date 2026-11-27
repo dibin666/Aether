@@ -958,6 +958,23 @@ pub(crate) async fn resolve_local_standard_candidate_payload_parts(
         Some(trace_id),
         transport.key.decrypted_auth_config.as_deref(),
     );
+    if crate::ai_serving::api_format_alias_matches(provider_api_format, "claude:messages") {
+        crate::ai_serving::transport::auth::sanitize_claude_request_body_for_anthropic_version(
+            &mut provider_request_body,
+            &provider_request_headers,
+        );
+        if crate::ai_serving::transport::vertex::is_vertex_transport_context(transport) {
+            if let Some(root) = provider_request_body.as_object_mut() {
+                root.remove("model");
+                if !root.contains_key("anthropic_version") {
+                    root.insert(
+                        "anthropic_version".to_string(),
+                        Value::String("vertex-2023-10-16".to_string()),
+                    );
+                }
+            }
+        }
+    }
     request_identity_response_encoding_when_redacted(
         &mut provider_request_headers,
         redaction.redacted,

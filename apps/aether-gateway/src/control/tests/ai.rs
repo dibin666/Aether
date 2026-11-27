@@ -155,10 +155,14 @@ fn classifies_openai_realtime_only_for_websocket_upgrades() {
 }
 
 #[test]
-fn classifies_openai_image_generation_and_edit_but_not_variation() {
+fn classifies_openai_image_generation_edit_and_variation() {
     let headers = headers(&[("authorization", "Bearer sk-test")]);
 
-    for path in ["/v1/images/generations", "/v1/images/edits"] {
+    for path in [
+        "/v1/images/generations",
+        "/v1/images/edits",
+        "/v1/images/variations",
+    ] {
         let uri: Uri = path.parse().expect("uri should parse");
         let decision = classify_control_route(&http::Method::POST, &uri, &headers)
             .expect("image route should classify");
@@ -171,9 +175,6 @@ fn classifies_openai_image_generation_and_edit_but_not_variation() {
         );
         assert!(decision.is_execution_runtime_candidate());
     }
-
-    let variation_uri: Uri = "/v1/images/variations".parse().expect("uri should parse");
-    assert!(classify_control_route(&http::Method::POST, &variation_uri, &headers).is_none());
 }
 
 #[test]

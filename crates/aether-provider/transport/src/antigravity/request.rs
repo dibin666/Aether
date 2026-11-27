@@ -632,7 +632,9 @@ mod tests {
                 assert_eq!(parameters["properties"]["name"]["minLength"], 1);
                 assert_eq!(envelope["model"], model);
             }
-            // The default public Gemini policy must remain unchanged.
+            // The default public Gemini policy uses standard JSON Schema via
+            // `parametersJsonSchema` for cross-format tool declarations while preserving
+            // native Gemini `parameters`.
             let public = build_standard_request_body(
                 &original,
                 source,
@@ -645,12 +647,11 @@ mod tests {
                 None,
             )
             .unwrap();
-            let parameters = &public["tools"][0]["functionDeclarations"][0]["parameters"];
+            let declaration = &public["tools"][0]["functionDeclarations"][0];
             if source == "gemini:generate_content" {
-                assert_eq!(parameters, &schema);
+                assert_eq!(&declaration["parameters"], &schema);
             } else {
-                assert!(parameters["properties"]["mode"].get("const").is_none());
-                assert_eq!(parameters["properties"]["name"]["minLength"], "1");
+                assert_eq!(&declaration["parametersJsonSchema"], &schema);
             }
         }
     }

@@ -123,7 +123,10 @@ pub(crate) fn apply_provider_request_routing_policy_to_decision_with_websocket_m
     transport: Option<&GatewayProviderTransportSnapshot>,
     websocket_continuation: bool,
 ) -> Result<(), GatewayError> {
-    let native_memories = decision.decision_kind.as_deref() == Some(OPENAI_MEMORIES_SYNC_PLAN_KIND);
+    let native_memories = decision.decision_kind.as_deref() == Some(OPENAI_MEMORIES_SYNC_PLAN_KIND)
+        || decision.decision_kind.as_deref().is_some_and(|kind| {
+            kind.ends_with("_resource_sync") || kind.ends_with("_resource_stream")
+        });
     let provider_api_format = decision
         .provider_api_format
         .clone()

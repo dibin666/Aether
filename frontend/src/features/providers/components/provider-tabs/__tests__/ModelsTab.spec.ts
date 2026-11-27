@@ -173,7 +173,8 @@ describe('ModelsTab model tests', () => {
   const endpoints = [
     { id: 'disabled-chat', api_format: 'openai:chat', is_active: false, active_keys: 0 },
     { id: 'active-chat', api_format: 'openai:chat', is_active: true, active_keys: 1 },
-    { id: 'unsupported', api_format: 'openai:realtime', is_active: false, active_keys: 1 },
+    { id: 'realtime', api_format: 'openai:realtime', is_active: true, active_keys: 1 },
+    { id: 'unsupported', api_format: '', is_active: false, active_keys: 1 },
   ] as InstanceType<typeof ModelsTab>['$props']['endpoints']
 
   it('uses a selected key even when the provider and endpoint are disabled', async () => {
@@ -201,20 +202,25 @@ describe('ModelsTab model tests', () => {
     expect(testMocks.startTest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       endpointId: 'disabled-chat',
       apiKeyIds: ['chat-key'],
+      applyModelMapping: true,
     }))
   })
 
-  it('defaults to an active endpoint and leaves key selection to normal scheduling', async () => {
+  it('defaults to an active endpoint, applies provider model mapping, and supports realtime selection', async () => {
     const { testState } = mountTab({ endpoints })
 
     await testState.testModelConnection(createModel())
     await settle()
+    testState.handleSelectTestEndpoint('realtime')
+    expect(testState.selectedTestEndpoint?.id).toBe('realtime')
+    testState.handleSelectTestEndpoint('active-chat')
     await testState.handleStartPendingTest()
 
     expect(testMocks.startTest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       mode: 'global',
       endpointId: 'active-chat',
       apiKeyIds: [],
+      applyModelMapping: true,
     }))
   })
 })

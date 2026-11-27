@@ -145,6 +145,7 @@ impl AiSyncExecutionPathPort for GatewaySyncExecutionPathPort<'_> {
                     self.state,
                     self.parts,
                     self.body_json,
+                    self.body_base64.as_deref(),
                     self.trace_id,
                     self.decision,
                     self.plan_kind,

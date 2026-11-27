@@ -612,11 +612,8 @@ fn apply_claude_responses_request_defaults(
     if !is_claude_messages_request(&canonical.extensions) {
         return;
     }
-    if mapped_model
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("gpt-5")
-    {
+    let lowered_model = mapped_model.trim().to_ascii_lowercase();
+    if lowered_model.starts_with("gpt-5") || lowered_model.starts_with("gpt-6") {
         output.remove("temperature");
         output.remove("top_p");
     }
@@ -1119,6 +1116,27 @@ fn canonical_tool_choice_to_responses(
         CanonicalToolChoice::Tool { name } => json!({
             "type": "function",
             "name": name,
+        }),
+        CanonicalToolChoice::AllowedTools { mode, names } => json!({
+            "type": "allowed_tools",
+            "mode": mode,
+            "tools": names
+                .iter()
+                .map(|name| {
+                    let tool_type = if tools
+                        .iter()
+                        .any(|tool| tool.name == *name && canonical_tool_is_openai_custom(tool))
+                    {
+                        "custom"
+                    } else {
+                        "function"
+                    };
+                    json!({
+                        "type": tool_type,
+                        "name": name,
+                    })
+                })
+                .collect::<Vec<_>>(),
         }),
     }
 }

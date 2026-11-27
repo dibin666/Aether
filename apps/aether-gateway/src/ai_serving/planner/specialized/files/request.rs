@@ -70,6 +70,22 @@ pub(super) async fn resolve_local_gemini_files_candidate_payload_parts(
         return None;
     }
 
+    if spec_metadata.decision_kind == GEMINI_FILES_UPLOAD_PLAN_KIND
+        && !candidate_matches_gemini_file_upload_session(state, parts, input, attempt).await
+    {
+        mark_skipped_local_gemini_files_candidate(
+            state,
+            input,
+            trace_id,
+            candidate,
+            attempt.candidate_index,
+            &attempt.candidate_id,
+            "gemini_file_mapping_mismatch",
+        )
+        .await;
+        return None;
+    }
+
     if let Some(skip_reason) =
         gemini_files_transport_unsupported_reason(transport, GEMINI_FILES_CANDIDATE_API_FORMAT)
     {
@@ -196,10 +212,11 @@ pub(super) async fn resolve_local_gemini_files_candidate_payload_parts(
         return None;
     };
 
-    let file_name = parts
-        .uri
-        .path()
-        .trim_start_matches("/v1beta/")
+    let path = parts.uri.path().trim();
+    let file_name = path
+        .strip_prefix("/v1beta/")
+        .or_else(|| path.strip_prefix("/v1/"))
+        .unwrap_or(path)
         .trim()
         .to_string();
 
@@ -244,8 +261,35 @@ async fn candidate_matches_owned_gemini_file_mapping(
         && mapping.key_id == attempt.eligible.transport.key.id
 }
 
+async fn candidate_matches_gemini_file_upload_session(
+    state: &AppState,
+    parts: &http::request::Parts,
+    input: &LocalGeminiFilesDecisionInput,
+    attempt: &LocalGeminiFilesCandidateAttempt,
+) -> bool {
+    let Some(upload_id) = parts
+        .uri
+        .query()
+        .and_then(|query| crate::handlers::shared::query_param_value(Some(query), "upload_id"))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    else {
+        return true;
+    };
+    let user_id = input.auth_context.user_id.trim();
+    let cache_key = format!("gemini_file_upload_key:{user_id}:{upload_id}");
+    match state.cache_get_string(&cache_key).await {
+        Ok(Some(pinned_key_id)) => pinned_key_id == attempt.eligible.transport.key.id,
+        _ => true,
+    }
+}
+
 pub(crate) fn normalize_gemini_file_name_from_path(path: &str) -> Option<String> {
-    let suffix = path.strip_prefix("/v1beta/files/")?.trim_matches('/');
+    let trimmed_path = path.trim();
+    let suffix = trimmed_path
+        .strip_prefix("/v1beta/files/")
+        .or_else(|| trimmed_path.strip_prefix("/v1/files/"))?
+        .trim_matches('/');
     let suffix = suffix.strip_suffix(":download").unwrap_or(suffix).trim();
     let suffix = suffix.strip_prefix("files/").unwrap_or(suffix).trim();
     if suffix.is_empty() || suffix.contains('/') {

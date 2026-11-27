@@ -244,6 +244,7 @@ export interface TestModelRequest {
   message?: string
   api_format?: string
   mode?: 'global' | 'direct' | 'pool'
+  test_mode?: string
   apply_model_mapping?: boolean
   mapped_model_name?: string
   request_headers?: Record<string, unknown>
@@ -297,6 +298,7 @@ export interface TestModelFailoverRequest {
   api_format?: string
   endpoint_id?: string
   message?: string
+  test_mode?: string
   apply_model_mapping?: boolean
   mapped_model_name?: string
   request_headers?: Record<string, unknown>
@@ -316,6 +318,9 @@ export interface TestAttemptDetail {
   status: 'success' | 'failed' | 'skipped' | 'cancelled' | 'pending' | 'streaming' | 'stream_interrupted' | 'available' | 'unused'
   skip_reason?: string | null
   error_message?: string | null
+  error_code?: string | null
+  error_type?: string | null
+  error_category?: string | null
   status_code?: number | null
   latency_ms?: number | null
   request_url?: string | null

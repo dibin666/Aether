@@ -103,11 +103,15 @@ pub fn from_raw(body_json: &Value) -> Option<CanonicalResponse> {
         let stop_reason =
             openai_finish_reason_to_canonical(choice.get("finish_reason").and_then(Value::as_str));
         let mut extensions = BTreeMap::new();
+        let mut openai_choice_ext = Map::new();
         if let Some(raw_finish_reason) = choice.get("finish_reason").cloned() {
-            extensions.insert(
-                "openai".to_string(),
-                json!({ "raw_finish_reason": raw_finish_reason }),
-            );
+            openai_choice_ext.insert("raw_finish_reason".to_string(), raw_finish_reason);
+        }
+        if let Some(logprobs) = choice.get("logprobs").filter(|value| !value.is_null()) {
+            openai_choice_ext.insert("logprobs".to_string(), logprobs.clone());
+        }
+        if !openai_choice_ext.is_empty() {
+            extensions.insert("openai".to_string(), Value::Object(openai_choice_ext));
         }
         outputs.push(CanonicalResponseOutput {
             index: choice
@@ -139,10 +143,7 @@ pub fn from_raw(body_json: &Value) -> Option<CanonicalResponse> {
         content,
         stop_reason,
         usage: openai_usage_to_canonical(body.get("usage")),
-        extensions: openai_extensions(
-            body,
-            &["id", "object", "model", "choices", "usage", "created"],
-        ),
+        extensions: openai_extensions(body, &["id", "object", "model", "choices", "usage"]),
     })
 }
 
@@ -184,6 +185,15 @@ pub fn to_raw(canonical: &CanonicalResponse) -> Value {
                 if output.index == 0 && fallback_index != 0 {
                     choice.insert("index".to_string(), Value::from(fallback_index as u64));
                 }
+                if let Some(logprobs) = output
+                    .extensions
+                    .get("openai")
+                    .and_then(Value::as_object)
+                    .and_then(|openai| openai.get("logprobs"))
+                    .cloned()
+                {
+                    choice.insert("logprobs".to_string(), logprobs);
+                }
                 Value::Object(choice)
             })
             .unwrap_or_else(|| json!({}))
@@ -203,13 +213,19 @@ pub fn to_raw(canonical: &CanonicalResponse) -> Value {
     });
     if let Some(created_at) = canonical
         .extensions
-        .get(OPENAI_RESPONSES_EXTENSION_NAMESPACE)
+        .get("openai")
+        .and_then(|value| value.get("created"))
         .or_else(|| {
             canonical
                 .extensions
-                .get(OPENAI_RESPONSES_LEGACY_EXTENSION_NAMESPACE)
+                .get(OPENAI_RESPONSES_EXTENSION_NAMESPACE)
+                .or_else(|| {
+                    canonical
+                        .extensions
+                        .get(OPENAI_RESPONSES_LEGACY_EXTENSION_NAMESPACE)
+                })
+                .and_then(|value| value.get("created_at"))
         })
-        .and_then(|value| value.get("created_at"))
         .and_then(|value| {
             value
                 .as_i64()
@@ -217,6 +233,14 @@ pub fn to_raw(canonical: &CanonicalResponse) -> Value {
         })
     {
         response["created"] = Value::from(created_at);
+    }
+    if let Some(system_fingerprint) = canonical
+        .extensions
+        .get("openai")
+        .and_then(|value| value.get("system_fingerprint"))
+        .cloned()
+    {
+        response["system_fingerprint"] = system_fingerprint;
     }
     if let Some(service_tier) = openai_service_tier_extension(&canonical.extensions).cloned() {
         response["service_tier"] = service_tier;

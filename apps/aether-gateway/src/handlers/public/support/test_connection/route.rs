@@ -22,14 +22,23 @@ use super::{
 const DEFAULT_NON_STREAM_TOTAL_TIMEOUT_MS: u64 = 300_000;
 const MAX_TEST_CONNECTION_RESPONSE_BYTES: usize = 256 * 1024;
 
-fn build_test_connection_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
+fn build_test_connection_client_with_proxy(
+    proxy_url: Option<&str>,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
         .no_proxy()
         .dns_resolver(Arc::new(ExecutionSafeDnsResolver))
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
-        .http2_adaptive_window(true)
-        .build()
+        .http2_adaptive_window(true);
+    if let Some(proxy_url) = proxy_url.map(str::trim).filter(|value| !value.is_empty()) {
+        builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
+    }
+    builder.build()
+}
+
+fn build_test_connection_client() -> Result<reqwest::Client, reqwest::Error> {
+    build_test_connection_client_with_proxy(None)
 }
 
 pub(super) async fn maybe_build_local_test_connection_route_response(
@@ -88,10 +97,11 @@ pub(super) async fn maybe_build_local_test_connection_route_response(
     }
 
     let (endpoint, format_value) = if let Some(api_format) = requested_api_format.as_deref() {
-        let Some(endpoint) = active_endpoints
-            .into_iter()
-            .find(|endpoint| endpoint.api_format.eq_ignore_ascii_case(api_format))
-        else {
+        let normalized_requested = crate::ai_serving::normalize_api_format_alias(api_format);
+        let Some(endpoint) = active_endpoints.into_iter().find(|endpoint| {
+            crate::ai_serving::normalize_api_format_alias(&endpoint.api_format)
+                == normalized_requested
+        }) else {
             return Some(
                 (
                     http::StatusCode::BAD_REQUEST,
@@ -104,7 +114,7 @@ pub(super) async fn maybe_build_local_test_connection_route_response(
                     .into_response(),
             );
         };
-        (endpoint, api_format.to_string())
+        (endpoint, normalized_requested)
     } else {
         let endpoint = active_endpoints.into_iter().next()?;
         let format_value = if endpoint.api_format.trim().is_empty() {
@@ -119,12 +129,22 @@ pub(super) async fn maybe_build_local_test_connection_route_response(
     if !matches!(
         format_value.as_str(),
         "openai:chat"
-            | "claude:messages"
-            | "gemini:generate_content"
-            | "gemini:interactions"
-            | "gemini:decisions"
+            | "openai:responses"
+            | "openai:responses:compact"
+            | "openai:search"
+            | "openai:embedding"
+            | "openai:rerank"
             | "openai:decisions"
             | "systemone:decisions"
+            | "claude:messages"
+            | "gemini:generate_content"
+            | "gemini:embedding"
+            | "gemini:interactions"
+            | "gemini:decisions"
+            | "jina:embedding"
+            | "jina:rerank"
+            | "doubao:embedding"
+            | "aliyun:multimodal_embedding"
     ) {
         return None;
     }
@@ -184,18 +204,58 @@ pub(super) async fn maybe_build_local_test_connection_route_response(
         }
     };
 
-    if transport.provider.proxy.is_some()
-        || transport.endpoint.proxy.is_some()
-        || transport.key.proxy.is_some()
-        || crate::provider_transport::resolve_transport_profile(&transport).is_some()
-    {
+    if crate::provider_transport::resolve_transport_profile(&transport).is_some() {
         return None;
     }
+    let resolved_proxy_url = match state
+        .resolve_transport_proxy_snapshot_with_tunnel_affinity(&transport)
+        .await
+    {
+        Some(proxy) if proxy.enabled == Some(false) => None,
+        Some(proxy)
+            if proxy.mode.as_deref() == Some("tunnel")
+                || proxy.url.as_deref().is_none_or(|url| url.trim().is_empty()) =>
+        {
+            return None;
+        }
+        Some(proxy) => proxy.url.map(|url| url.trim().to_string()),
+        None => None,
+    };
 
     let mut provider_request_body = match format_value.as_str() {
         "openai:chat" => json!({
             "model": model,
             "messages": [{"role": "user", "content": "Health check"}],
+        }),
+        "openai:responses" | "openai:responses:compact" => json!({
+            "model": model,
+            "input": "Health check",
+            "max_output_tokens": 16,
+        }),
+        "openai:search" => json!({
+            "model": model,
+            "input": "Health check",
+        }),
+        "openai:embedding" | "jina:embedding" | "doubao:embedding" => json!({
+            "model": model,
+            "input": "Health check",
+        }),
+        "gemini:embedding" => json!({
+            "content": {
+                "parts": [{"text": "Health check"}],
+            },
+        }),
+        "aliyun:multimodal_embedding" => json!({
+            "model": model,
+            "input": {
+                "contents": [{"text": "Health check"}],
+            },
+        }),
+        "openai:rerank" | "jina:rerank" => json!({
+            "model": model,
+            "query": "Health check",
+            "documents": ["ok"],
+            "top_n": 1,
         }),
         "claude:messages" => json!({
             "model": model,
@@ -251,42 +311,38 @@ pub(super) async fn maybe_build_local_test_connection_route_response(
         return None;
     }
 
-    let oauth_auth = match format_value.as_str() {
-        "openai:chat"
-        | "claude:messages"
-        | "gemini:generate_content"
-        | "gemini:interactions"
-        | "gemini:decisions"
-        | "openai:decisions"
-        | "systemone:decisions" => match state.resolve_local_oauth_request_auth(&transport).await {
-            Ok(Some(crate::provider_transport::LocalResolvedOAuthRequestAuth::Header {
-                name,
-                value,
-            })) => Some((name, value)),
-            _ => None,
-        },
+    let oauth_auth = match state.resolve_local_oauth_request_auth(&transport).await {
+        Ok(Some(crate::provider_transport::LocalResolvedOAuthRequestAuth::Header {
+            name,
+            value,
+        })) => Some((name, value)),
         _ => None,
     };
 
     let auth = match format_value.as_str() {
-        "openai:chat" => {
+        "openai:chat"
+        | "openai:responses"
+        | "openai:responses:compact"
+        | "openai:search"
+        | "openai:embedding"
+        | "openai:rerank"
+        | "openai:decisions"
+        | "jina:embedding"
+        | "jina:rerank"
+        | "doubao:embedding"
+        | "aliyun:multimodal_embedding" => {
             crate::provider_transport::auth::resolve_local_openai_bearer_auth(&transport)
                 .or(oauth_auth.clone())
         }
-        "claude:messages" => {
+        "claude:messages" | "systemone:decisions" => {
             crate::provider_transport::auth::resolve_local_standard_auth(&transport)
                 .or(oauth_auth.clone())
         }
-        "gemini:generate_content" | "gemini:interactions" | "gemini:decisions" => {
+        "gemini:generate_content"
+        | "gemini:embedding"
+        | "gemini:interactions"
+        | "gemini:decisions" => {
             crate::provider_transport::auth::resolve_local_gemini_auth(&transport)
-                .or(oauth_auth.clone())
-        }
-        "openai:decisions" => {
-            crate::provider_transport::auth::resolve_local_openai_bearer_auth(&transport)
-                .or(oauth_auth.clone())
-        }
-        "systemone:decisions" => {
-            crate::provider_transport::auth::resolve_local_standard_auth(&transport)
                 .or(oauth_auth.clone())
         }
         _ => None,
@@ -373,7 +429,7 @@ pub(super) async fn maybe_build_local_test_connection_route_response(
             );
         }
     };
-    let test_client = match build_test_connection_client() {
+    let test_client = match build_test_connection_client_with_proxy(resolved_proxy_url.as_deref()) {
         Ok(client) => client,
         Err(_) => {
             return Some(

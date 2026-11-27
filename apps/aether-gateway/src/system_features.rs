@@ -658,11 +658,15 @@ mod tests {
             default_reasoning_mapping("openai:responses:compact", "fast"),
             Some(json!({ "service_tier": "priority" }))
         );
-        assert_eq!(default_reasoning_mapping("claude:messages", "fast"), None);
+        assert_eq!(
+            default_reasoning_mapping("claude:messages", "fast"),
+            Some(json!({ "speed": "fast" }))
+        );
         assert_eq!(
             default_reasoning_mapping("gemini:generate_content", "fast"),
-            None
+            Some(json!({ "serviceTier": "PRIORITY" }))
         );
+        assert_eq!(default_reasoning_mapping("openai:search", "fast"), None);
     }
 
     #[test]

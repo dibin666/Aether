@@ -101,14 +101,25 @@ function extractResponseText(responseBody: unknown, depth = 0): string | null {
   const outputText = compactPreviewText(responseBody.output_text)
   if (outputText) return outputText
 
+  const directText = compactPreviewText(responseBody.text)
+  if (directText) return directText
+
   const topLevelContentText = extractTextFromContentParts(responseBody.content, depth + 1)
   if (topLevelContentText) return topLevelContentText
 
   const choicesText = extractChoicesText(responseBody.choices, depth + 1)
   if (choicesText) return choicesText
 
+  const outputString = typeof responseBody.output === 'string'
+    ? compactPreviewText(responseBody.output)
+    : null
+  if (outputString) return outputString
+
   const outputTextParts = extractOutputText(responseBody.output, depth + 1)
   if (outputTextParts) return outputTextParts
+
+  const interactionsText = extractInteractionsOutputText(responseBody.outputs, depth + 1)
+  if (interactionsText) return interactionsText
 
   const candidateText = extractGeminiCandidateText(responseBody.candidates, depth + 1)
   if (candidateText) return candidateText
@@ -129,11 +140,17 @@ function extractImagePreview(responseBody: unknown, depth = 0): string | null {
   const outputPreview = extractImagePreviewFromCollection(responseBody.output, depth + 1)
   if (outputPreview) return outputPreview
 
+  const outputsPreview = extractImagePreviewFromCollection(responseBody.outputs, depth + 1)
+  if (outputsPreview) return outputsPreview
+
   const imagesPreview = extractImagePreviewFromCollection(responseBody.images, depth + 1)
   if (imagesPreview) return imagesPreview
 
   const contentPreview = extractImagePreviewFromContentParts(responseBody.content, depth + 1)
   if (contentPreview) return contentPreview
+
+  const candidateImagePreview = extractGeminiCandidateImagePreview(responseBody.candidates, depth + 1)
+  if (candidateImagePreview) return candidateImagePreview
 
   return null
 }
@@ -144,7 +161,7 @@ function collectImagePreviews(
   seen: Set<string>,
   depth: number,
 ) {
-  if (depth > 5 || previews.length >= MODEL_TEST_IMAGE_PREVIEW_MAX_ITEMS || value == null) return
+  if (depth > 6 || previews.length >= MODEL_TEST_IMAGE_PREVIEW_MAX_ITEMS || value == null) return
 
   if (Array.isArray(value)) {
     for (const item of value) {
@@ -163,14 +180,31 @@ function collectImagePreviews(
     value.body,
     value.data,
     value.output,
+    value.outputs,
     value.images,
     value.content,
+    value.candidates,
+    value.parts,
+    value.inlineData,
+    value.inline_data,
     value.item,
   ]
   for (const nested of nestedValues) {
     collectImagePreviews(nested, previews, seen, depth + 1)
     if (previews.length >= MODEL_TEST_IMAGE_PREVIEW_MAX_ITEMS) return
   }
+}
+
+function recordHasExplicitImageMime(value: JsonRecord): boolean {
+  const raw = [
+    value.mime_type,
+    value.mimeType,
+    value.mime,
+    value.media_type,
+    value.content_type,
+    value.type,
+  ].find(candidate => typeof candidate === 'string' && candidate.trim().toLowerCase().startsWith('image/'))
+  return typeof raw === 'string'
 }
 
 function collectImagePreviewFromRecord(
@@ -191,7 +225,12 @@ function collectImagePreviewFromRecord(
 
   pushImagePreview(previews, seen, imageUrlToPreview(value.url, 'url'))
   pushImagePreview(previews, seen, base64ImageToPreview(value.b64_json, mime))
-  pushImagePreview(previews, seen, base64ImageToPreview(value.data, mime))
+  if (
+    typeof value.data === 'string'
+    && (value.data.trim().startsWith('data:image/') || recordHasExplicitImageMime(value))
+  ) {
+    pushImagePreview(previews, seen, base64ImageToPreview(value.data, mime))
+  }
   if (value.type === 'image_generation_call') {
     pushImagePreview(previews, seen, base64ImageToPreview(value.result, mime))
   }
@@ -263,11 +302,12 @@ function imageMimeFromRecord(value: JsonRecord): string {
 
   const raw = [
     value.mime_type,
+    value.mimeType,
     value.mime,
     value.media_type,
     value.content_type,
     value.type,
-  ].find(candidate => typeof candidate === 'string' && candidate.trim().startsWith('image/'))
+  ].find(candidate => typeof candidate === 'string' && candidate.trim().toLowerCase().startsWith('image/'))
 
   if (typeof raw === 'string') {
     const normalized = raw.trim().toLowerCase()
@@ -295,6 +335,12 @@ function extractResponseReasoning(responseBody: unknown, depth = 0): string | nu
 
   const outputReasoning = extractOutputReasoning(responseBody.output, depth + 1)
   if (outputReasoning) return outputReasoning
+
+  const interactionsReasoning = extractInteractionsOutputReasoning(responseBody.outputs)
+  if (interactionsReasoning) return interactionsReasoning
+
+  const geminiReasoning = extractGeminiCandidateReasoning(responseBody.candidates)
+  if (geminiReasoning) return geminiReasoning
 
   return null
 }
@@ -430,16 +476,82 @@ function extractImagePreviewFromRecord(value: JsonRecord, depth: number): string
     ?? extractImagePreviewFromContentParts(value.content, depth + 1)
 }
 
+function extractInteractionsOutputText(value: unknown, depth: number): string | null {
+  if (!Array.isArray(value)) return null
+  const parts: string[] = []
+  for (const item of value) {
+    if (!isJsonRecord(item)) continue
+    if (item.type === 'thought') continue
+    const text = compactPreviewText(item.text)
+      ?? extractTextFromContentParts(item.content, depth + 1)
+    if (text) parts.push(text)
+  }
+  return joinPreviewParts(parts)
+}
+
+function extractInteractionsOutputReasoning(value: unknown): string | null {
+  if (!Array.isArray(value)) return null
+  const parts: string[] = []
+  for (const item of value) {
+    if (!isJsonRecord(item)) continue
+    if (item.type === 'thought') {
+      const thought = compactPreviewText(item.thought) ?? compactPreviewText(item.text)
+      if (thought) parts.push(thought)
+    }
+  }
+  return joinPreviewParts(parts)
+}
+
 function extractGeminiCandidateText(value: unknown, depth: number): string | null {
   if (!Array.isArray(value)) return null
 
   for (const candidate of value) {
     if (!isJsonRecord(candidate) || !isJsonRecord(candidate.content)) continue
-
-    const text = extractTextFromContentParts(candidate.content.parts, depth + 1)
+    const rawParts = candidate.content.parts
+    if (!Array.isArray(rawParts)) continue
+    const visibleParts = rawParts.filter(part => !(isJsonRecord(part) && part.thought === true))
+    const text = extractTextFromContentParts(visibleParts, depth + 1)
     if (text) return text
   }
 
+  return null
+}
+
+function extractGeminiCandidateReasoning(value: unknown): string | null {
+  if (!Array.isArray(value)) return null
+  const parts: string[] = []
+  for (const candidate of value) {
+    if (!isJsonRecord(candidate) || !isJsonRecord(candidate.content)) continue
+    if (!Array.isArray(candidate.content.parts)) continue
+    for (const part of candidate.content.parts) {
+      if (isJsonRecord(part) && part.thought === true) {
+        const thought = compactPreviewText(part.text)
+        if (thought) parts.push(thought)
+      }
+    }
+  }
+  return joinPreviewParts(parts)
+}
+
+function extractGeminiCandidateImagePreview(value: unknown, depth: number): string | null {
+  if (!Array.isArray(value)) return null
+  for (const candidate of value) {
+    if (!isJsonRecord(candidate) || !isJsonRecord(candidate.content)) continue
+    if (!Array.isArray(candidate.content.parts)) continue
+    for (const part of candidate.content.parts) {
+      if (!isJsonRecord(part)) continue
+      const inline = isJsonRecord(part.inlineData)
+        ? part.inlineData
+        : isJsonRecord(part.inline_data)
+          ? part.inline_data
+          : null
+      if (inline && recordHasExplicitImageMime(inline) && compactPreviewText(inline.data)) {
+        return t('ui.imageBase64')
+      }
+      const preview = extractImagePreviewFromRecord(part, depth + 1)
+      if (preview) return preview
+    }
+  }
   return null
 }
 
@@ -463,15 +575,111 @@ function extractReasoningFromContentParts(value: unknown, depth = 0): string | n
 function extractResponseSummary(responseBody: unknown): string | null {
   if (!isJsonRecord(responseBody)) return null
 
+  if (responseBody.websocket === true) {
+    const count = typeof responseBody.event_count === 'number'
+      ? responseBody.event_count
+      : Array.isArray(responseBody.events)
+        ? responseBody.events.length
+        : 0
+    const lastType = isJsonRecord(responseBody.last_event) && typeof responseBody.last_event.type === 'string'
+      ? responseBody.last_event.type
+      : null
+    return compactPreviewText(
+      lastType
+        ? `WebSocket 101 · ${count} events (${lastType})`
+        : `WebSocket 101 · ${count} events`,
+    )
+  }
+
+  if (typeof responseBody.input_tokens === 'number' && !responseBody.content && !responseBody.choices) {
+    return `input_tokens: ${responseBody.input_tokens}`
+  }
+
+  // Gemini / Vertex embeddings
+  if (isJsonRecord(responseBody.embedding) && Array.isArray(responseBody.embedding.values)) {
+    return t('providers.migration.embeddingDimensions760d5a', { value: String(responseBody.embedding.values.length) })
+  }
+  if (Array.isArray(responseBody.embeddings)) {
+    const dim = responseBody.embeddings
+      .map(item => isJsonRecord(item) && Array.isArray(item.values) ? item.values.length : null)
+      .find((size): size is number => typeof size === 'number')
+    if (dim != null) return t('providers.migration.embeddingDimensions760d5a', { value: String(dim) })
+  }
+  if (Array.isArray(responseBody.predictions)) {
+    const dim = responseBody.predictions
+      .map(item => (
+        isJsonRecord(item)
+        && isJsonRecord(item.embeddings)
+        && Array.isArray(item.embeddings.values)
+          ? item.embeddings.values.length
+          : null
+      ))
+      .find((size): size is number => typeof size === 'number')
+    if (dim != null) return t('providers.migration.embeddingDimensions760d5a', { value: String(dim) })
+  }
+
+  // Aliyun multimodal embeddings
+  if (isJsonRecord(responseBody.output) && Array.isArray(responseBody.output.embeddings)) {
+    const dim = responseBody.output.embeddings
+      .map(item => isJsonRecord(item) && Array.isArray(item.embedding) ? item.embedding.length : null)
+      .find((size): size is number => typeof size === 'number')
+    if (dim != null) return t('providers.migration.embeddingDimensions760d5a', { value: String(dim) })
+  }
+
+  // Doubao multimodal single-object embedding data
+  if (isJsonRecord(responseBody.data) && Array.isArray(responseBody.data.embedding)) {
+    return t('providers.migration.embeddingDimensions760d5a', { value: String(responseBody.data.embedding.length) })
+  }
+
   if (Array.isArray(responseBody.data)) {
     const embeddingDimensions = responseBody.data
       .map(item => isJsonRecord(item) && Array.isArray(item.embedding) ? item.embedding.length : null)
       .find((size): size is number => typeof size === 'number')
     if (embeddingDimensions != null) return t('providers.migration.embeddingDimensions760d5a', { value: String(embeddingDimensions) })
+    const hasStringEmbedding = responseBody.data.some(
+      item => isJsonRecord(item) && typeof item.embedding === 'string' && item.embedding.trim().length > 0,
+    )
+    if (hasStringEmbedding) return t('providers.migration.returnedEntriesea1f1c', { value: String(responseBody.data.length) })
     if (responseBody.data.length > 0) return t('providers.migration.returnedEntriesea1f1c', { value: String(responseBody.data.length) })
   }
 
   if (Array.isArray(responseBody.results)) return t('providers.migration.rerankResults89755f', { value: String(responseBody.results.length) })
+
+  // Decisions formats (answers / decisions)
+  const decisionMap = isJsonRecord(responseBody.answers)
+    ? responseBody.answers
+    : isJsonRecord(responseBody.decisions)
+      ? responseBody.decisions
+      : null
+  if (decisionMap) {
+    const entries = Object.entries(decisionMap)
+      .slice(0, 4)
+      .map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : String(v)}`)
+    if (entries.length > 0) return compactPreviewText(entries.join(', '))
+  }
+
+  // Responses compact
+  if (responseBody.object === 'response.compaction' && Array.isArray(responseBody.output)) {
+    return t('providers.migration.returnedEntriesea1f1c', { value: String(responseBody.output.length) })
+  }
+
+  // Gemini Files list or upload
+  if (Array.isArray(responseBody.files)) {
+    return t('providers.migration.returnedEntriesea1f1c', { value: String(responseBody.files.length) })
+  }
+  if (isJsonRecord(responseBody.file) && typeof responseBody.file.name === 'string') {
+    const state = typeof responseBody.file.state === 'string' ? ` (${responseBody.file.state})` : ''
+    return compactPreviewText(`${responseBody.file.name}${state}`)
+  }
+
+  // Video long-running operations / tasks
+  if (typeof responseBody.name === 'string' && responseBody.name.includes('operations/')) {
+    const state = responseBody.done === true ? 'done' : 'running'
+    return compactPreviewText(`${responseBody.name} (${state})`)
+  }
+  if (typeof responseBody.id === 'string' && typeof responseBody.status === 'string') {
+    return compactPreviewText(`${responseBody.id} (${responseBody.status})`)
+  }
 
   const model = compactPreviewText(responseBody.model)
   if (model) return t('providers.migration.returnedModeld9bbdd', { value: String(model) })

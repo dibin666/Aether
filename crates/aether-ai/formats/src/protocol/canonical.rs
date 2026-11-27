@@ -66,6 +66,7 @@ pub enum CanonicalToolChoice {
     None,
     Required,
     Tool { name: String },
+    AllowedTools { mode: String, names: Vec<String> },
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -248,12 +249,24 @@ pub struct CanonicalUsage {
     pub cache_creation_ephemeral_1h_tokens: u64,
     #[serde(default)]
     pub reasoning_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub input_audio_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub output_audio_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub accepted_prediction_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rejected_prediction_tokens: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extensions: BTreeMap<String, Value>,
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -266,7 +279,7 @@ pub enum CanonicalEmbeddingInput {
     Multimodal(Vec<CanonicalEmbeddingContent>),
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CanonicalEmbeddingContent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -274,6 +287,10 @@ pub struct CanonicalEmbeddingContent {
     pub image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_images: Option<Vec<String>>,
 }
@@ -316,6 +333,14 @@ impl CanonicalEmbeddingContent {
             .video
             .as_ref()
             .is_some_and(|value| value.trim().is_empty());
+        let audio_empty = self
+            .audio
+            .as_ref()
+            .is_some_and(|value| value.trim().is_empty());
+        let pdf_empty = self
+            .pdf
+            .as_ref()
+            .is_some_and(|value| value.trim().is_empty());
         let multi_images_empty = self.multi_images.as_ref().is_some_and(|values| {
             values.is_empty() || values.iter().any(|value| value.trim().is_empty())
         });
@@ -331,10 +356,24 @@ impl CanonicalEmbeddingContent {
                 .video
                 .as_ref()
                 .is_some_and(|value| !value.trim().is_empty())
+            || self
+                .audio
+                .as_ref()
+                .is_some_and(|value| !value.trim().is_empty())
+            || self
+                .pdf
+                .as_ref()
+                .is_some_and(|value| !value.trim().is_empty())
             || self.multi_images.as_ref().is_some_and(|values| {
                 !values.is_empty() && values.iter().all(|value| !value.trim().is_empty())
             });
-        !has_any || text_empty || image_empty || video_empty || multi_images_empty
+        !has_any
+            || text_empty
+            || image_empty
+            || video_empty
+            || audio_empty
+            || pdf_empty
+            || multi_images_empty
     }
 }
 
@@ -376,14 +415,28 @@ impl CanonicalRerankRequest {
     }
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CanonicalEmbedding {
     #[serde(default)]
     pub index: usize,
     #[serde(default)]
     pub embedding: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_embedding: Option<Value>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extensions: BTreeMap<String, Value>,
+}
+
+impl CanonicalEmbedding {
+    pub fn is_empty(&self) -> bool {
+        self.embedding.is_empty() && self.raw_embedding.is_none()
+    }
+
+    pub fn embedding_value(&self) -> Value {
+        self.raw_embedding
+            .clone()
+            .unwrap_or_else(|| json!(self.embedding))
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -392,6 +445,31 @@ pub struct CanonicalEmbeddingResponse {
     pub model: String,
     #[serde(default)]
     pub embeddings: Vec<CanonicalEmbedding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<CanonicalUsage>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanonicalRerankResult {
+    #[serde(default)]
+    pub index: usize,
+    pub relevance_score: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CanonicalRerankResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub results: Vec<CanonicalRerankResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<CanonicalUsage>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -507,6 +585,10 @@ impl fmt::Debug for CanonicalToolChoice {
             Self::None => debug.field("kind", &"none"),
             Self::Required => debug.field("kind", &"required"),
             Self::Tool { name } => debug.field("kind", &"tool").field("name_len", &name.len()),
+            Self::AllowedTools { mode, names } => debug
+                .field("kind", &"allowed_tools")
+                .field("mode", mode)
+                .field("names_len", &names.len()),
         }
         .finish()
     }
@@ -771,6 +853,8 @@ impl fmt::Debug for CanonicalEmbeddingContent {
             .field("text_len", &debug_string_len(self.text.as_deref()))
             .field("image_len", &debug_string_len(self.image.as_deref()))
             .field("video_len", &debug_string_len(self.video.as_deref()))
+            .field("audio_len", &debug_string_len(self.audio.as_deref()))
+            .field("pdf_len", &debug_string_len(self.pdf.as_deref()))
             .field(
                 "multi_images_summary",
                 &self
@@ -820,6 +904,7 @@ impl fmt::Debug for CanonicalEmbedding {
             .debug_struct("CanonicalEmbedding")
             .field("index", &self.index)
             .field("embedding_len", &self.embedding.len())
+            .field("has_raw_embedding", &self.raw_embedding.is_some())
             .field("extension_count", &self.extensions.len())
             .finish()
     }
@@ -1449,6 +1534,7 @@ pub fn from_embedding_to_canonical_response(
             crate::formats::openai::embedding::response::from_namespace(body_json, "openai")
         }
         "jina" => crate::formats::openai::embedding::response::from_namespace(body_json, "jina"),
+        "doubao" => crate::formats::doubao::embedding::response::from(body_json),
         "gemini" => crate::formats::gemini::embedding::response::from(body_json),
         "aliyun" => crate::formats::aliyun::embedding::response::from(body_json),
         _ => None,
@@ -1462,6 +1548,31 @@ pub fn canonical_to_embedding_response(
     match namespace {
         "openai" => crate::formats::openai::embedding::response::to(canonical),
         "jina" => crate::formats::jina::embedding::response::to(canonical),
+        "doubao" => crate::formats::doubao::embedding::response::to(canonical),
+        "gemini" => crate::formats::gemini::embedding::response::to(canonical),
+        "aliyun" => crate::formats::aliyun::embedding::response::to(canonical),
+        _ => None,
+    }
+}
+
+pub fn from_rerank_to_canonical_response(
+    body_json: &Value,
+    namespace: &str,
+) -> Option<CanonicalRerankResponse> {
+    match namespace {
+        "openai" => crate::formats::openai::rerank::response::from(body_json),
+        "jina" => crate::formats::jina::rerank::response::from(body_json),
+        _ => None,
+    }
+}
+
+pub fn canonical_to_rerank_response(
+    canonical: &CanonicalRerankResponse,
+    namespace: &str,
+) -> Option<Value> {
+    match namespace {
+        "openai" => crate::formats::openai::rerank::response::to(canonical),
+        "jina" => crate::formats::jina::rerank::response::to(canonical),
         _ => None,
     }
 }
@@ -2204,6 +2315,63 @@ pub(crate) fn claude_media_block_to_canonical(
             filename: None,
             extensions: claude_extensions(block, &["type", "source"]),
         }),
+        (false, "file") => Some(CanonicalContentBlock::File {
+            data: None,
+            file_id: source
+                .get("file_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            file_url: None,
+            media_type,
+            filename: block
+                .get("title")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            extensions: claude_extensions(block, &["type", "source"]),
+        }),
+        (false, "text") => {
+            let mut extensions = claude_extensions(block, &["type", "source"]);
+            canonical_extension_object_mut(&mut extensions, CLAUDE_EXTENSION_NAMESPACE)
+                .insert("source_type".to_string(), Value::String("text".to_string()));
+            Some(CanonicalContentBlock::File {
+                data: source
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                file_id: None,
+                file_url: None,
+                media_type: media_type.or_else(|| Some("text/plain".to_string())),
+                filename: block
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                extensions,
+            })
+        }
+        (false, "content") => {
+            let mut extensions = claude_extensions(block, &["type", "source"]);
+            let claude_ext =
+                canonical_extension_object_mut(&mut extensions, CLAUDE_EXTENSION_NAMESPACE);
+            claude_ext.insert(
+                "source_type".to_string(),
+                Value::String("content".to_string()),
+            );
+            if let Some(content) = source.get("content").cloned() {
+                claude_ext.insert("source_content".to_string(), content);
+            }
+            let text_data = source.get("content").map(openai_responses_tool_output_text);
+            Some(CanonicalContentBlock::File {
+                data: text_data,
+                file_id: None,
+                file_url: None,
+                media_type: Some("text/plain".to_string()),
+                filename: block
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                extensions,
+            })
+        }
         _ => Some(CanonicalContentBlock::Unknown {
             raw_type: block
                 .get("type")
@@ -3775,7 +3943,7 @@ fn canonical_message_blocks_to_openai_chat(
             match message.role {
                 CanonicalRole::Assistant => "assistant",
                 CanonicalRole::System => "system",
-                CanonicalRole::Developer => "system",
+                CanonicalRole::Developer => "developer",
                 CanonicalRole::Tool => "tool",
                 CanonicalRole::Unknown | CanonicalRole::User => "user",
             }
@@ -4674,6 +4842,10 @@ pub(crate) fn claude_tools_to_canonical(
             builtin_tools.push(tool.clone());
             continue;
         }
+        if !tool_type.is_empty() && tool_type != "custom" {
+            builtin_tools.push(tool.clone());
+            continue;
+        }
         let name = tool_object
             .get("name")
             .and_then(Value::as_str)
@@ -4686,11 +4858,11 @@ pub(crate) fn claude_tools_to_canonical(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
             parameters: tool_object.get("input_schema").cloned(),
-            strict: None,
+            strict: tool_object.get("strict").and_then(Value::as_bool),
             extensions: {
                 let mut extensions = claude_extensions(
                     tool_object,
-                    &["type", "name", "description", "input_schema"],
+                    &["type", "name", "description", "input_schema", "strict"],
                 );
                 if let Some(input_schema) = tool_object.get("input_schema").cloned() {
                     canonical_extension_object_mut(&mut extensions, "claude")
@@ -4837,7 +5009,7 @@ pub(crate) fn claude_thinking_to_canonical(
         enabled: thinking
             .and_then(|value| value.get("type"))
             .and_then(Value::as_str)
-            .is_none_or(|value| value == "enabled"),
+            .is_none_or(|value| matches!(value, "enabled" | "adaptive")),
         budget_tokens: thinking
             .and_then(|value| value.get("budget_tokens"))
             .and_then(Value::as_u64),
@@ -5236,18 +5408,41 @@ pub(crate) fn gemini_tool_choice_to_canonical(
         .get("functionCallingConfig")
         .or_else(|| tool_config.get("function_calling_config"))?
         .as_object()?;
-    if let Some(name) = function_config
+    if let Some(allowed) = function_config
         .get("allowedFunctionNames")
         .or_else(|| function_config.get("allowed_function_names"))
         .and_then(Value::as_array)
-        .and_then(|values| values.first())
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
     {
-        return Some(CanonicalToolChoice::Tool {
-            name: name.to_string(),
-        });
+        let names = allowed
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .collect::<Vec<_>>();
+        if names.len() == 1 {
+            return Some(CanonicalToolChoice::Tool {
+                name: names[0].clone(),
+            });
+        }
+        if names.len() > 1 {
+            let mode = match function_config
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_uppercase()
+                .as_str()
+            {
+                "ANY" | "REQUIRED" => "required",
+                "NONE" => "none",
+                _ => "auto",
+            };
+            return Some(CanonicalToolChoice::AllowedTools {
+                mode: mode.to_string(),
+                names,
+            });
+        }
     }
     match function_config
         .get("mode")
@@ -5710,6 +5905,19 @@ pub(crate) fn canonical_tool_choice_to_openai(choice: &CanonicalToolChoice) -> V
             "type": "function",
             "function": { "name": name },
         }),
+        CanonicalToolChoice::AllowedTools { mode, names } => json!({
+            "type": "allowed_tools",
+            "allowed_tools": {
+                "mode": mode,
+                "tools": names
+                    .iter()
+                    .map(|name| json!({
+                        "type": "function",
+                        "function": { "name": name },
+                    }))
+                    .collect::<Vec<_>>(),
+            },
+        }),
     }
 }
 
@@ -6051,22 +6259,56 @@ pub(crate) fn canonical_block_to_claude(
             ..
         } => {
             if let Some(file_id) = file_id.as_ref().filter(|value| !value.is_empty()) {
-                return Some(Some(json!({
-                    "type": "text",
-                    "text": format!("[File: {file_id}]"),
-                })));
+                let mut out = Map::new();
+                out.insert("type".to_string(), Value::String("document".to_string()));
+                out.insert(
+                    "source".to_string(),
+                    json!({
+                        "type": "file",
+                        "file_id": file_id,
+                    }),
+                );
+                out.extend(namespace_extension_object(
+                    extensions,
+                    CLAUDE_EXTENSION_NAMESPACE,
+                    &out,
+                ));
+                return Some(Some(Value::Object(out)));
             }
+            let claude_ext = extensions
+                .get(CLAUDE_EXTENSION_NAMESPACE)
+                .and_then(Value::as_object);
+            let source = match claude_ext
+                .and_then(|ext| ext.get("source_type"))
+                .and_then(Value::as_str)
+            {
+                Some("text") => Some(json!({
+                    "type": "text",
+                    "media_type": media_type.as_deref().unwrap_or("text/plain"),
+                    "data": data.as_deref().unwrap_or_default(),
+                })),
+                Some("content") => {
+                    let content = claude_ext
+                        .and_then(|ext| ext.get("source_content"))
+                        .cloned()
+                        .unwrap_or_else(|| Value::String(data.clone().unwrap_or_default()));
+                    Some(json!({
+                        "type": "content",
+                        "content": content,
+                    }))
+                }
+                _ => {
+                    claude_source_value(media_type.as_deref(), data.as_deref(), file_url.as_deref())
+                }
+            }?;
             let mut out = Map::new();
             out.insert("type".to_string(), Value::String("document".to_string()));
-            out.insert(
-                "source".to_string(),
-                claude_source_value(media_type.as_deref(), data.as_deref(), file_url.as_deref())?,
-            );
-            out.extend(namespace_extension_object(
-                extensions,
-                CLAUDE_EXTENSION_NAMESPACE,
-                &out,
-            ));
+            out.insert("source".to_string(), source);
+            let mut extra =
+                namespace_extension_object(extensions, CLAUDE_EXTENSION_NAMESPACE, &out);
+            extra.remove("source_type");
+            extra.remove("source_content");
+            out.extend(extra);
             Some(Some(Value::Object(out)))
         }
         CanonicalContentBlock::Audio {
@@ -6358,6 +6600,9 @@ pub(crate) fn canonical_tools_to_claude(canonical: &CanonicalRequest) -> Vec<Val
                         claude_input_schema_from_tool_parameters(tool.parameters.as_ref())
                     }),
             );
+            if let Some(strict) = tool.strict {
+                out.insert("strict".to_string(), Value::Bool(strict));
+            }
             let mut extra = namespace_extension_object(&tool.extensions, "claude", &out);
             extra.remove("raw_input_schema");
             out.extend(extra);
@@ -6404,6 +6649,15 @@ pub(crate) fn canonical_tool_choice_to_claude(
         Some(CanonicalToolChoice::Tool { name }) => Some(json!({
             "type": "tool",
             "name": name,
+        })),
+        Some(CanonicalToolChoice::AllowedTools { mode, .. }) => Some(json!({
+            "type": if mode.eq_ignore_ascii_case("required") {
+                "any"
+            } else if mode.eq_ignore_ascii_case("none") {
+                "none"
+            } else {
+                "auto"
+            },
         })),
         None => parallel_tool_calls.map(|_| json!({ "type": "auto" })),
     }?;
@@ -6638,6 +6892,34 @@ pub(crate) fn openai_usage_to_canonical(value: Option<&Value>) -> Option<Canonic
         })
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let input_audio_tokens = usage
+        .get("prompt_tokens_details")
+        .or_else(|| usage.get("input_tokens_details"))
+        .and_then(Value::as_object)
+        .and_then(|details| details.get("audio_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_audio_tokens = usage
+        .get("completion_tokens_details")
+        .or_else(|| usage.get("output_tokens_details"))
+        .and_then(Value::as_object)
+        .and_then(|details| details.get("audio_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let accepted_prediction_tokens = usage
+        .get("completion_tokens_details")
+        .or_else(|| usage.get("output_tokens_details"))
+        .and_then(Value::as_object)
+        .and_then(|details| details.get("accepted_prediction_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let rejected_prediction_tokens = usage
+        .get("completion_tokens_details")
+        .or_else(|| usage.get("output_tokens_details"))
+        .and_then(Value::as_object)
+        .and_then(|details| details.get("rejected_prediction_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     Some(CanonicalUsage {
         input_tokens,
         input_tokens_include_cache: cache_read_tokens > 0 || cache_write_tokens > 0,
@@ -6649,6 +6931,10 @@ pub(crate) fn openai_usage_to_canonical(value: Option<&Value>) -> Option<Canonic
         cache_read_tokens,
         cache_write_tokens,
         reasoning_tokens,
+        input_audio_tokens,
+        output_audio_tokens,
+        accepted_prediction_tokens,
+        rejected_prediction_tokens,
         extensions: openai_extensions(
             usage,
             &["prompt_tokens", "completion_tokens", "total_tokens"],
@@ -6752,6 +7038,7 @@ pub(crate) fn claude_usage_to_canonical(value: Option<&Value>) -> Option<Canonic
             ],
         ),
         reasoning_tokens,
+        ..CanonicalUsage::default()
     })
 }
 
@@ -6816,22 +7103,59 @@ pub(crate) fn canonical_usage_to_openai(value: &CanonicalUsage) -> Value {
         "completion_tokens": value.output_tokens,
         "total_tokens": total_tokens,
     });
-    if value.reasoning_tokens > 0 {
-        output["completion_tokens_details"] = json!({
-            "reasoning_tokens": value.reasoning_tokens,
-        });
-    }
-    if value.cache_read_tokens > 0 {
-        output["prompt_tokens_details"] = json!({
-            "cached_tokens": value.cache_read_tokens,
-        });
-    }
-    if value.cache_write_tokens > 0 {
-        if output.get("prompt_tokens_details").is_none() {
-            output["prompt_tokens_details"] = json!({});
+    if value.reasoning_tokens > 0
+        || value.output_audio_tokens > 0
+        || value.accepted_prediction_tokens > 0
+        || value.rejected_prediction_tokens > 0
+    {
+        let mut details = Map::new();
+        if value.reasoning_tokens > 0 {
+            details.insert(
+                "reasoning_tokens".to_string(),
+                Value::from(value.reasoning_tokens),
+            );
         }
-        output["prompt_tokens_details"]["cache_write_tokens"] =
-            Value::from(value.cache_write_tokens);
+        if value.output_audio_tokens > 0 {
+            details.insert(
+                "audio_tokens".to_string(),
+                Value::from(value.output_audio_tokens),
+            );
+        }
+        if value.accepted_prediction_tokens > 0 {
+            details.insert(
+                "accepted_prediction_tokens".to_string(),
+                Value::from(value.accepted_prediction_tokens),
+            );
+        }
+        if value.rejected_prediction_tokens > 0 {
+            details.insert(
+                "rejected_prediction_tokens".to_string(),
+                Value::from(value.rejected_prediction_tokens),
+            );
+        }
+        output["completion_tokens_details"] = Value::Object(details);
+    }
+    if value.cache_read_tokens > 0 || value.cache_write_tokens > 0 || value.input_audio_tokens > 0 {
+        let mut details = Map::new();
+        if value.cache_read_tokens > 0 {
+            details.insert(
+                "cached_tokens".to_string(),
+                Value::from(value.cache_read_tokens),
+            );
+        }
+        if value.cache_write_tokens > 0 {
+            details.insert(
+                "cache_write_tokens".to_string(),
+                Value::from(value.cache_write_tokens),
+            );
+        }
+        if value.input_audio_tokens > 0 {
+            details.insert(
+                "audio_tokens".to_string(),
+                Value::from(value.input_audio_tokens),
+            );
+        }
+        output["prompt_tokens_details"] = Value::Object(details);
     }
     output
 }
@@ -6844,22 +7168,43 @@ pub(crate) fn canonical_usage_to_openai_responses_usage(value: &CanonicalUsage) 
         "output_tokens": value.output_tokens,
         "total_tokens": total_tokens,
     });
-    if value.reasoning_tokens > 0 {
-        output["output_tokens_details"] = json!({
-            "reasoning_tokens": value.reasoning_tokens,
-        });
-    }
-    if value.cache_read_tokens > 0 {
-        output["input_tokens_details"] = json!({
-            "cached_tokens": value.cache_read_tokens,
-        });
-    }
-    if value.cache_write_tokens > 0 {
-        if output.get("input_tokens_details").is_none() {
-            output["input_tokens_details"] = json!({});
+    if value.reasoning_tokens > 0 || value.output_audio_tokens > 0 {
+        let mut details = Map::new();
+        if value.reasoning_tokens > 0 {
+            details.insert(
+                "reasoning_tokens".to_string(),
+                Value::from(value.reasoning_tokens),
+            );
         }
-        output["input_tokens_details"]["cache_write_tokens"] =
-            Value::from(value.cache_write_tokens);
+        if value.output_audio_tokens > 0 {
+            details.insert(
+                "audio_tokens".to_string(),
+                Value::from(value.output_audio_tokens),
+            );
+        }
+        output["output_tokens_details"] = Value::Object(details);
+    }
+    if value.cache_read_tokens > 0 || value.cache_write_tokens > 0 || value.input_audio_tokens > 0 {
+        let mut details = Map::new();
+        if value.cache_read_tokens > 0 {
+            details.insert(
+                "cached_tokens".to_string(),
+                Value::from(value.cache_read_tokens),
+            );
+        }
+        if value.cache_write_tokens > 0 {
+            details.insert(
+                "cache_write_tokens".to_string(),
+                Value::from(value.cache_write_tokens),
+            );
+        }
+        if value.input_audio_tokens > 0 {
+            details.insert(
+                "audio_tokens".to_string(),
+                Value::from(value.input_audio_tokens),
+            );
+        }
+        output["input_tokens_details"] = Value::Object(details);
     }
     if let (Some(output), Some(provider_fields)) = (
         output.as_object_mut(),
@@ -7339,10 +7684,21 @@ pub(crate) fn strip_claude_billing_header(text: &str) -> String {
 fn rerank_document_is_empty(value: &Value) -> bool {
     match value {
         Value::String(text) => text.trim().is_empty(),
-        Value::Object(object) => object
-            .get("text")
-            .and_then(Value::as_str)
-            .is_some_and(|text| text.trim().is_empty()),
+        Value::Object(object) => {
+            if object.is_empty() {
+                return true;
+            }
+            let has_non_text_modality = ["image", "image_url", "pdf", "audio", "video"]
+                .iter()
+                .any(|key| object.get(*key).is_some_and(|v| !v.is_null()));
+            if has_non_text_modality {
+                return false;
+            }
+            object
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.trim().is_empty())
+        }
         Value::Null => true,
         _ => false,
     }
@@ -7428,30 +7784,22 @@ mod tests {
                 CanonicalEmbeddingInput::Multimodal(vec![
                     CanonicalEmbeddingContent {
                         text: Some("white running shoes".to_string()),
-                        image: None,
-                        video: None,
-                        multi_images: None,
+                        ..Default::default()
                     },
                     CanonicalEmbeddingContent {
-                        text: None,
                         image: Some("https://example.com/shoe.png".to_string()),
-                        video: None,
-                        multi_images: None,
+                        ..Default::default()
                     },
                     CanonicalEmbeddingContent {
-                        text: None,
-                        image: None,
                         video: Some("https://example.com/demo.mp4".to_string()),
-                        multi_images: None,
+                        ..Default::default()
                     },
                     CanonicalEmbeddingContent {
-                        text: None,
-                        image: None,
-                        video: None,
                         multi_images: Some(vec![
                             "https://example.com/a.png".to_string(),
                             "https://example.com/b.png".to_string(),
                         ]),
+                        ..Default::default()
                     },
                 ]),
             ),
@@ -7705,8 +8053,9 @@ mod tests {
         assert_eq!(canonical.embeddings[0].index, 0);
         assert_eq!(canonical.embeddings[1].index, 7);
         assert!(super::canonical_to_embedding_response(&canonical, "jina").is_some());
-        assert!(super::canonical_to_embedding_response(&canonical, "gemini").is_none());
-        assert!(super::canonical_to_embedding_response(&canonical, "doubao").is_none());
+        assert!(super::canonical_to_embedding_response(&canonical, "gemini").is_some());
+        assert!(super::canonical_to_embedding_response(&canonical, "doubao").is_some());
+        assert!(super::canonical_to_embedding_response(&canonical, "aliyun").is_some());
     }
 
     #[test]
@@ -7717,6 +8066,7 @@ mod tests {
             embeddings: vec![CanonicalEmbedding {
                 index: 0,
                 embedding: vec![0.1, 0.2, 0.3],
+                raw_embedding: None,
                 extensions: Default::default(),
             }],
             usage: Some(CanonicalUsage {
@@ -7796,7 +8146,7 @@ mod tests {
         let rebuilt = canonical_to_openai_chat_request(&canonical).expect("openai chat request");
         assert_eq!(rebuilt["model"], "gpt-5");
         assert_eq!(rebuilt["messages"][0]["role"], "system");
-        assert_eq!(rebuilt["messages"][1]["role"], "system");
+        assert_eq!(rebuilt["messages"][1]["role"], "developer");
         assert_eq!(
             rebuilt["messages"][2]["content"][1]["image_url"]["url"],
             "data:image/png;base64,iVBORw0KGgo="

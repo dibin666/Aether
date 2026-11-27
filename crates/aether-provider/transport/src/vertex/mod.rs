@@ -25,10 +25,19 @@ pub use policy::{
     supports_local_vertex_gemini_transport_with_network,
 };
 pub use url::{
-    build_vertex_api_key_gemini_content_url, build_vertex_api_key_gemini_embedding_url,
-    build_vertex_api_key_imagen_content_url, build_vertex_service_account_gemini_content_url,
-    build_vertex_service_account_gemini_embedding_url, resolve_vertex_service_account_region,
-    VERTEX_API_KEY_BASE_URL,
+    build_vertex_api_key_anthropic_url, build_vertex_api_key_fetch_predict_operation_url,
+    build_vertex_api_key_gemini_content_url, build_vertex_api_key_gemini_content_url_with_version,
+    build_vertex_api_key_gemini_embedding_url, build_vertex_api_key_gemini_interactions_url,
+    build_vertex_api_key_google_model_url_with_version, build_vertex_api_key_imagen_content_url,
+    build_vertex_service_account_anthropic_url,
+    build_vertex_service_account_fetch_predict_operation_url,
+    build_vertex_service_account_gemini_content_url,
+    build_vertex_service_account_gemini_content_url_with_version,
+    build_vertex_service_account_gemini_embedding_url,
+    build_vertex_service_account_gemini_interactions_url,
+    build_vertex_service_account_google_model_url_with_version,
+    build_vertex_service_account_openai_compat_url, resolve_vertex_api_version,
+    resolve_vertex_service_account_region, DEFAULT_VERTEX_API_VERSION, VERTEX_API_KEY_BASE_URL,
 };
 
 pub const PROVIDER_TYPE: &str = "vertex_ai";

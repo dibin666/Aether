@@ -121,7 +121,56 @@ pub(crate) fn client_session_affinity_from_api_request(
     headers: &http::HeaderMap,
     body_json: Option<&Value>,
 ) -> Option<ClientSessionAffinity> {
-    client_session_scope_from_api_request(api_format, headers, body_json)?.scheduler_affinity()
+    client_session_affinity_from_api_request_with_path(api_format, None, headers, body_json)
+}
+
+pub(crate) fn client_session_affinity_from_api_request_with_path(
+    api_format: &str,
+    request_path: Option<&str>,
+    headers: &http::HeaderMap,
+    body_json: Option<&Value>,
+) -> Option<ClientSessionAffinity> {
+    client_session_scope_from_api_request(api_format, headers, body_json)
+        .and_then(|scope| scope.scheduler_affinity())
+        .or_else(|| resource_path_session_affinity(request_path))
+}
+
+fn resource_path_session_affinity(request_path: Option<&str>) -> Option<ClientSessionAffinity> {
+    let raw_path = request_path?.split('?').next()?.trim();
+    let (kind, rest) = [
+        ("response", raw_path.strip_prefix("/v1/responses/")),
+        ("conversation", raw_path.strip_prefix("/v1/conversations/")),
+        (
+            "chat_completion",
+            raw_path.strip_prefix("/v1/chat/completions/"),
+        ),
+        (
+            "claude_batch",
+            raw_path.strip_prefix("/v1/messages/batches/"),
+        ),
+        ("file", raw_path.strip_prefix("/v1/files/")),
+        ("file", raw_path.strip_prefix("/v1beta/files/")),
+        (
+            "interaction",
+            raw_path.strip_prefix("/v1beta/interactions/"),
+        ),
+        ("interaction", raw_path.strip_prefix("/v1/interactions/")),
+        ("gemini_batch", raw_path.strip_prefix("/v1beta/batches/")),
+        (
+            "cached_content",
+            raw_path.strip_prefix("/v1beta/cachedContents/"),
+        ),
+    ]
+    .into_iter()
+    .find_map(|(kind, suffix)| suffix.map(|value| (kind, value)))?;
+    let resource_id = rest.split('/').next()?.trim();
+    if resource_id.is_empty() || matches!(resource_id, "compact" | "input_tokens" | "register") {
+        return None;
+    }
+    Some(ClientSessionAffinity {
+        client_family: Some(kind.to_string()),
+        session_key: Some(format!("resource={kind}:{resource_id}")),
+    })
 }
 
 fn client_session_scope_from_api_request(
@@ -389,6 +438,9 @@ impl ClientSessionScopeAdapter for GenericSessionScopeAdapter {
                 &["prompt_cache_key"],
                 &["conversation_id"],
                 &["conversationId"],
+                &["conversation"],
+                &["previous_response_id"],
+                &["previous_interaction_id"],
                 &["session_id"],
                 &["sessionId"],
                 &["metadata", "session_id"],

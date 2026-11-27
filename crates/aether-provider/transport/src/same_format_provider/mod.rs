@@ -280,15 +280,22 @@ pub fn classify_same_format_provider_request_behavior_for_operation(
             aether_ai_formats::ApiOperation::ClaudeCountTokens
                 | aether_ai_formats::ApiOperation::OpenAiMemoriesSummarize
         )
-    );
-    let upstream_is_stream = !operation_requires_sync
-        && aether_ai_formats::resolve_upstream_is_stream_for_provider(
-            transport.endpoint.config.as_ref(),
-            transport.provider.provider_type.as_str(),
-            params.provider_api_format,
-            params.require_streaming,
-            is_kiro || is_antigravity || gemini_cli_requires_upstream_streaming,
-        );
+    ) || (api_operation
+        == Some(aether_ai_formats::ApiOperation::ResourcePassthrough)
+        && !params.require_streaming);
+    let upstream_is_stream =
+        if api_operation == Some(aether_ai_formats::ApiOperation::ResourcePassthrough) {
+            params.require_streaming
+        } else {
+            !operation_requires_sync
+                && aether_ai_formats::resolve_upstream_is_stream_for_provider(
+                    transport.endpoint.config.as_ref(),
+                    transport.provider.provider_type.as_str(),
+                    params.provider_api_format,
+                    params.require_streaming,
+                    is_kiro || is_antigravity || gemini_cli_requires_upstream_streaming,
+                )
+        };
     let force_body_stream_field = !operation_requires_sync
         && aether_ai_formats::api_format_uses_body_stream_field(params.provider_api_format)
         && aether_ai_formats::endpoint_config_forces_upstream_stream_policy(
@@ -451,18 +458,46 @@ fn build_same_format_provider_request_body_inner(
     };
     match input.family {
         SameFormatProviderFamily::Standard => {
-            let previous_model = provider_request_body.get("model").cloned();
-            provider_request_body.insert(
-                "model".to_string(),
-                Value::String(input.mapped_model.to_string()),
-            );
-            if previous_model != Some(Value::String(input.mapped_model.to_string())) {
-                record_compatibility_edit(
-                    &mut compatibility_edits,
-                    "model",
-                    SameFormatProviderCompatibilityEditAction::RuntimeRewrite,
-                    "rewrote request model to mapped upstream model",
+            if input.is_vertex
+                && aether_ai_formats::api_format_alias_matches(
+                    input.provider_api_format,
+                    "claude:messages",
+                )
+            {
+                if provider_request_body.remove("model").is_some() {
+                    record_compatibility_edit(
+                        &mut compatibility_edits,
+                        "model",
+                        SameFormatProviderCompatibilityEditAction::ProviderCompatibilityRewrite,
+                        "removed request model because Anthropic-on-Vertex carries model in URL",
+                    );
+                }
+                if !provider_request_body.contains_key("anthropic_version") {
+                    provider_request_body.insert(
+                        "anthropic_version".to_string(),
+                        Value::String("vertex-2023-10-16".to_string()),
+                    );
+                    record_compatibility_edit(
+                        &mut compatibility_edits,
+                        "anthropic_version",
+                        SameFormatProviderCompatibilityEditAction::ProviderCompatibilityRewrite,
+                        "added Vertex Anthropic version field",
+                    );
+                }
+            } else {
+                let previous_model = provider_request_body.get("model").cloned();
+                provider_request_body.insert(
+                    "model".to_string(),
+                    Value::String(input.mapped_model.to_string()),
                 );
+                if previous_model != Some(Value::String(input.mapped_model.to_string())) {
+                    record_compatibility_edit(
+                        &mut compatibility_edits,
+                        "model",
+                        SameFormatProviderCompatibilityEditAction::RuntimeRewrite,
+                        "rewrote request model to mapped upstream model",
+                    );
+                }
             }
         }
         SameFormatProviderFamily::Gemini => {
@@ -517,6 +552,27 @@ fn build_same_format_provider_request_body_inner(
                 "body",
                 SameFormatProviderCompatibilityEditAction::ProviderCompatibilityRewrite,
                 "sanitized Claude Code request body for provider compatibility",
+            );
+        }
+    }
+    if aether_ai_formats::api_format_alias_matches(input.provider_api_format, "claude:messages") {
+        let anthropic_version = input
+            .request_headers
+            .and_then(|headers| headers.get("anthropic-version"))
+            .and_then(|value| value.to_str().ok());
+        let before = compatibility_edits
+            .is_some()
+            .then(|| provider_request_body.clone());
+        crate::auth::sanitize_claude_request_body_for_version_str(
+            &mut provider_request_body,
+            anthropic_version,
+        );
+        if before.is_some_and(|before| before != provider_request_body) {
+            record_compatibility_edit(
+                &mut compatibility_edits,
+                "body",
+                SameFormatProviderCompatibilityEditAction::ProviderCompatibilityRewrite,
+                "sanitized Claude request body for anthropic-version compatibility",
             );
         }
     }
@@ -796,6 +852,25 @@ pub fn build_same_format_provider_upstream_url(
     )
 }
 
+pub fn build_same_format_provider_resource_upstream_url(
+    transport: &GatewayProviderTransportSnapshot,
+    request_path: &str,
+    params: SameFormatProviderUpstreamUrlParams<'_>,
+) -> Option<String> {
+    crate::build_same_format_resource_upstream_url(
+        transport,
+        request_path,
+        TransportRequestUrlParams {
+            provider_api_format: params.provider_api_format,
+            mapped_model: Some(params.mapped_model),
+            upstream_is_stream: params.upstream_is_stream,
+            request_query: params.request_query,
+            kiro_api_region: params.kiro_api_region,
+            api_operation: params.api_operation,
+        },
+    )
+}
+
 pub fn build_same_format_provider_headers(
     input: SameFormatProviderHeadersInput<'_>,
 ) -> Option<BTreeMap<String, String>> {
@@ -998,7 +1073,14 @@ pub fn resolve_same_format_provider_direct_auth(
         return resolve_grok_session_auth(transport);
     }
     if behavior.is_vertex {
-        None
+        if aether_ai_formats::normalize_api_format_alias(provider_api_format).starts_with("gemini:")
+        {
+            None
+        } else {
+            resolve_local_openai_bearer_auth(transport).or_else(|| {
+                resolve_same_format_standard_direct_auth(transport, provider_api_format)
+            })
+        }
     } else {
         match family {
             SameFormatProviderFamily::Standard => {

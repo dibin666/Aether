@@ -241,7 +241,13 @@ export function attemptDetail(attempt: TestAttemptDetail): string {
   if (attempt.status === 'cancelled') return t('ui.testCanceled')
   if (attempt.status === 'unused') return t('ui.notRequestedAfterSuccess')
   if (attempt.skip_reason) return formatModelTestDiagnostic(attempt.skip_reason)
-  if (attempt.error_message) return formatModelTestDiagnostic(attempt.error_message)
+  if (attempt.error_message) {
+    const base = formatModelTestDiagnostic(attempt.error_message)
+    const extras = [attempt.error_type, attempt.error_code]
+      .map(value => value?.trim())
+      .filter((value, index, list): value is string => Boolean(value) && list.indexOf(value) === index)
+    return extras.length > 0 ? `${base} (${extras.join(' / ')})` : base
+  }
   if (attempt.status === 'success') {
     return extractModelTestResponsePreview(attempt.response_body)
       ?? (attempt.effective_model ? t('providers.migration.requestModel97c199', { value: String(attempt.effective_model) }) : attempt.endpoint_base_url)

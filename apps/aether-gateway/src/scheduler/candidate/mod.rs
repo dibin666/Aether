@@ -326,7 +326,7 @@ pub(crate) async fn list_selectable_candidates_for_required_capability_without_r
 
 fn required_capability_match_mode(required_capability: &str) -> RequiredCapabilityMatchMode {
     match required_capability.trim().to_ascii_lowercase().as_str() {
-        "cache_1h" | "context_1m" => RequiredCapabilityMatchMode::Compatible,
+        "" | "cache_1h" | "context_1m" => RequiredCapabilityMatchMode::Compatible,
         _ => RequiredCapabilityMatchMode::Exclusive,
     }
 }

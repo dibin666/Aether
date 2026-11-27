@@ -29,7 +29,7 @@ use crate::ai_serving::{
     ai_local_execution_contract_for_formats, extract_pool_sticky_session_token,
     resolve_local_decision_execution_runtime_auth_context, GatewayControlDecision, PlannerAppState,
 };
-use crate::client_session_affinity::client_session_affinity_from_api_request;
+use crate::client_session_affinity::client_session_affinity_from_api_request_with_path;
 use crate::clock::current_unix_secs;
 use crate::{AppState, GatewayError};
 
@@ -71,6 +71,41 @@ async fn list_provider_candidates(
         .model_directive_policy
         .resolve_reasoning(spec.api_format, Some(&input.requested_model));
     let routing_model = resolution.base_model().unwrap_or(&input.requested_model);
+    let ordering_config =
+        crate::ai_serving::planner::candidate_ranking::scheduler_ordering_config_for_routing_policy(
+            input.routing_policy.as_ref(),
+        );
+    if spec
+        .operation
+        .is_some_and(crate::ai_serving::ApiOperation::is_resource_passthrough)
+        && routing_model.is_empty()
+    {
+        let mut selected = state
+            .list_selectable_candidates_for_required_capability_without_requested_model(
+                spec.api_format,
+                "",
+                spec.require_streaming,
+                Some(&input.auth_snapshot),
+                input.client_session_affinity.as_ref(),
+                current_unix_secs(),
+                ordering_config.clone(),
+            )
+            .await?;
+        if selected.is_empty() && spec.api_format == "openai:responses" {
+            selected = state
+                .list_selectable_candidates_for_required_capability_without_requested_model(
+                    "openai:chat",
+                    "",
+                    spec.require_streaming,
+                    Some(&input.auth_snapshot),
+                    input.client_session_affinity.as_ref(),
+                    current_unix_secs(),
+                    ordering_config,
+                )
+                .await?;
+        }
+        return Ok((selected, Vec::new()));
+    }
     let (candidates, skipped) = state
         .list_selectable_candidates_with_skip_reasons_for_request_operation(
             spec.api_format,
@@ -81,10 +116,10 @@ async fn list_provider_candidates(
             input.client_session_affinity.as_ref(),
             current_unix_secs(),
             false,
-            spec.operation.map(|operation| operation.as_str()),
-            crate::ai_serving::planner::candidate_ranking::scheduler_ordering_config_for_routing_policy(
-                input.routing_policy.as_ref(),
-            ),
+            spec.operation
+                .filter(|operation| !operation.is_resource_passthrough())
+                .map(|operation| operation.as_str()),
+            ordering_config,
         )
         .await?;
     Ok((
@@ -116,51 +151,76 @@ pub(crate) async fn resolve_local_same_format_provider_decision_input(
         return Ok(None);
     };
 
-    let requested_model = if spec_metadata.api_format == "openai:transcription" {
-        let encoded = body_base64
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| GatewayError::Client {
-                status: http::StatusCode::BAD_REQUEST,
-                message: crate::ai_serving::OpenAiTranscriptionRequestError::InvalidMultipart
-                    .detail()
-                    .to_string(),
-            })?;
-        let body = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .map_err(|_| GatewayError::Client {
-                status: http::StatusCode::BAD_REQUEST,
-                message: crate::ai_serving::OpenAiTranscriptionRequestError::InvalidMultipart
-                    .detail()
-                    .to_string(),
-            })?;
-        let content_type = parts
-            .headers
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok());
-        parse_openai_transcription_request(content_type, &body)
-            .map_err(|error| GatewayError::Client {
-                status: http::StatusCode::BAD_REQUEST,
-                message: error.detail().to_string(),
-            })?
-            .requested_model
-    } else {
-        let Some(requested_model) = extract_requested_model_from_request(
-            parts,
-            body_json,
-            spec_metadata
-                .requested_model_family
-                .expect("same-format provider specs should declare requested-model family"),
-        ) else {
-            return Ok(None);
+    let is_resource_passthrough = spec
+        .operation
+        .is_some_and(crate::ai_serving::ApiOperation::is_resource_passthrough);
+    let requested_model =
+        if spec_metadata.api_format == "openai:transcription" && !is_resource_passthrough {
+            let encoded = body_base64
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| GatewayError::Client {
+                    status: http::StatusCode::BAD_REQUEST,
+                    message: crate::ai_serving::OpenAiTranscriptionRequestError::InvalidMultipart
+                        .detail()
+                        .to_string(),
+                })?;
+            let body = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|_| GatewayError::Client {
+                    status: http::StatusCode::BAD_REQUEST,
+                    message: crate::ai_serving::OpenAiTranscriptionRequestError::InvalidMultipart
+                        .detail()
+                        .to_string(),
+                })?;
+            let content_type = parts
+                .headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok());
+            parse_openai_transcription_request(content_type, &body)
+                .map_err(|error| GatewayError::Client {
+                    status: http::StatusCode::BAD_REQUEST,
+                    message: error.detail().to_string(),
+                })?
+                .requested_model
+        } else if is_resource_passthrough {
+            extract_requested_model_from_request(
+                parts,
+                body_json,
+                spec_metadata
+                    .requested_model_family
+                    .expect("same-format provider specs should declare requested-model family"),
+            )
+            .or_else(|| {
+                body_json
+                    .get("requests")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|requests| requests.first())
+                    .and_then(|item| item.get("params"))
+                    .and_then(|params| params.get("model"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_default()
+        } else {
+            let Some(requested_model) = extract_requested_model_from_request(
+                parts,
+                body_json,
+                spec_metadata
+                    .requested_model_family
+                    .expect("same-format provider specs should declare requested-model family"),
+            ) else {
+                return Ok(None);
+            };
+            requested_model
         };
-        requested_model
-    };
 
     let resolved_input = match resolve_local_authenticated_decision_input(
         state,
         auth_context,
-        Some(requested_model.as_str()),
+        (!requested_model.is_empty()).then_some(requested_model.as_str()),
         decision.auth_endpoint_signature.as_deref(),
         None,
         &decision.model_directive_policy,
@@ -184,8 +244,9 @@ pub(crate) async fn resolve_local_same_format_provider_decision_input(
     input.request_auth_channel = decision.request_auth_channel.clone();
     input.client_surface = decision.client_surface;
     input.gateway_credential_carrier = decision.gateway_credential_carrier;
-    input.client_session_affinity = client_session_affinity_from_api_request(
+    input.client_session_affinity = client_session_affinity_from_api_request_with_path(
         spec_metadata.api_format,
+        Some(parts.uri.path()),
         &parts.headers,
         Some(body_json),
     );
@@ -226,11 +287,13 @@ pub(crate) async fn materialize_local_same_format_provider_candidate_attempts(
     );
     let (candidates, preselection_skipped) =
         list_provider_candidates(planner_state, input, spec).await?;
+    let requested_model_ref =
+        (!input.requested_model.is_empty()).then_some(input.requested_model.as_str());
     let outcome = materialize_local_execution_candidates_with_serving(
         planner_state,
         trace_id,
         spec_metadata.api_format,
-        Some(&input.requested_model),
+        requested_model_ref,
         Some(&input.auth_snapshot),
         input.client_session_affinity.as_ref(),
         input.required_capabilities.as_ref(),
@@ -311,7 +374,7 @@ pub(crate) async fn build_local_same_format_provider_candidate_attempt_source<'a
         planner_state,
         trace_id,
         spec_metadata.api_format,
-        Some(&input.requested_model),
+        (!input.requested_model.is_empty()).then_some(input.requested_model.as_str()),
         Some(&input.auth_snapshot),
         input.client_session_affinity.as_ref(),
         input.required_capabilities.as_ref(),

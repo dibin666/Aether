@@ -4,7 +4,7 @@ use aether_data_contracts::repository::video_tasks::{
 };
 use serde_json::{json, Map, Value};
 
-use crate::transport::{gemini_response_video_url, gemini_video_metadata};
+use crate::transport::gemini_video_metadata_from_provider_body;
 use crate::types::sanitize_video_task_error_code;
 use crate::{
     build_video_follow_up_report_context, current_unix_timestamp_secs, gemini_metadata_video_url,
@@ -41,26 +41,111 @@ pub fn map_gemini_stored_task_to_read_response(
     }
 }
 
-fn build_gemini_completed_body(task: StoredVideoTask) -> Value {
-    let operation_name = stored_task_operation_name(&task);
-    let short_id = task.short_id.unwrap_or_default();
+fn stored_task_gemini_metadata(task: &StoredVideoTask) -> Option<&Value> {
+    task.request_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("rust_local_snapshot"))
+        .and_then(|snapshot| snapshot.get("Gemini"))
+        .and_then(|gemini| gemini.get("metadata"))
+}
 
-    json!({
+fn build_gemini_client_completed_body(
+    operation_name: &str,
+    short_id: &str,
+    metadata: Option<&Value>,
+) -> Value {
+    let stored_gvr = metadata
+        .and_then(|value| value.get("response"))
+        .and_then(|value| value.get("generateVideoResponse"));
+    let sample_count = stored_gvr
+        .and_then(|gvr| gvr.get("generatedSamples"))
+        .and_then(Value::as_array)
+        .map(|samples| samples.len())
+        .unwrap_or(1)
+        .max(1);
+    let samples = (0..sample_count)
+        .map(|idx| {
+            let uri = if idx == 0 {
+                format!("/v1beta/files/aev_{short_id}:download?alt=media")
+            } else {
+                format!("/v1beta/files/aev_{short_id}:download?alt=media&index={idx}")
+            };
+            let mime_type = stored_gvr
+                .and_then(|gvr| gvr.get("generatedSamples"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.get(idx))
+                .and_then(|sample| sample.get("video"))
+                .and_then(|video| video.get("mimeType"))
+                .and_then(Value::as_str)
+                .unwrap_or("video/mp4");
+            json!({
+                "video": {
+                    "uri": uri,
+                    "mimeType": mime_type
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut gvr = Map::from_iter([("generatedSamples".to_string(), Value::Array(samples))]);
+    if let Some(count) = stored_gvr.and_then(|g| g.get("raiMediaFilteredCount")) {
+        gvr.insert("raiMediaFilteredCount".to_string(), count.clone());
+    }
+    if let Some(reasons) = stored_gvr.and_then(|g| g.get("raiMediaFilteredReasons")) {
+        gvr.insert("raiMediaFilteredReasons".to_string(), reasons.clone());
+    }
+    let mut body = json!({
         "name": operation_name,
         "done": true,
         "response": {
-            "generateVideoResponse": {
-                "generatedSamples": [
-                    {
-                        "video": {
-                            "uri": format!("/v1beta/files/aev_{short_id}:download?alt=media"),
-                            "mimeType": "video/mp4"
-                        }
-                    }
-                ]
-            }
+            "generateVideoResponse": Value::Object(gvr)
         }
+    });
+    if let Some(op_metadata) = metadata.and_then(|value| value.get("operationMetadata")) {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("metadata".to_string(), op_metadata.clone());
+        }
+    }
+    body
+}
+
+fn build_gemini_client_pending_body(operation_name: &str, metadata: Option<&Value>) -> Value {
+    json!({
+        "name": operation_name,
+        "done": false,
+        "metadata": metadata
+            .and_then(|value| value.get("operationMetadata"))
+            .cloned()
+            .unwrap_or_else(|| json!({})),
     })
+}
+
+pub fn build_gemini_operation_payload_from_stored_task(task: &StoredVideoTask) -> Value {
+    let operation_name = stored_task_operation_name(task);
+    let metadata = stored_task_gemini_metadata(task);
+    match task.status {
+        VideoTaskStatus::Completed => build_gemini_client_completed_body(
+            &operation_name,
+            task.short_id.as_deref().unwrap_or_default(),
+            metadata,
+        ),
+        VideoTaskStatus::Failed | VideoTaskStatus::Expired => json!({
+            "name": operation_name,
+            "done": true,
+            "error": {
+                "code": sanitize_video_task_error_code(task.error_code.clone())
+                    .unwrap_or_else(|| "unknown".to_string()),
+                "message": "Video generation failed",
+            }
+        }),
+        _ => build_gemini_client_pending_body(&operation_name, metadata),
+    }
+}
+
+fn build_gemini_completed_body(task: StoredVideoTask) -> Value {
+    let operation_name = stored_task_operation_name(&task);
+    let short_id = task.short_id.as_deref().unwrap_or_default();
+    let metadata = stored_task_gemini_metadata(&task);
+    build_gemini_client_completed_body(&operation_name, short_id, metadata)
 }
 
 fn build_gemini_failed_body(task: StoredVideoTask) -> Value {
@@ -76,11 +161,9 @@ fn build_gemini_failed_body(task: StoredVideoTask) -> Value {
 }
 
 fn build_gemini_pending_body(task: StoredVideoTask) -> Value {
-    json!({
-        "name": stored_task_operation_name(&task),
-        "done": false,
-        "metadata": {}
-    })
+    let operation_name = stored_task_operation_name(&task);
+    let metadata = stored_task_gemini_metadata(&task);
+    build_gemini_client_pending_body(&operation_name, metadata)
 }
 
 fn stored_task_operation_name(task: &StoredVideoTask) -> String {
@@ -114,12 +197,7 @@ impl GeminiVideoTaskSeed {
                 self.error_message = None;
             }
             self.metadata = if error.is_none() {
-                gemini_video_metadata(
-                    provider_body
-                        .get("response")
-                        .and_then(gemini_response_video_url)
-                        .as_deref(),
-                )
+                gemini_video_metadata_from_provider_body(provider_body)
             } else {
                 json!({})
             };
@@ -130,7 +208,12 @@ impl GeminiVideoTaskSeed {
         self.progress_percent = 50;
         self.error_code = None;
         self.error_message = None;
-        self.metadata = json!({});
+        let partial = gemini_video_metadata_from_provider_body(provider_body);
+        self.metadata = partial
+            .get("operationMetadata")
+            .cloned()
+            .map(|operation_metadata| json!({ "operationMetadata": operation_metadata }))
+            .unwrap_or_else(|| json!({}));
     }
 
     pub fn build_get_follow_up_plan(&self, trace_id: &str) -> Option<ExecutionPlan> {
@@ -259,22 +342,11 @@ impl GeminiVideoTaskSeed {
     pub fn client_body_json(&self) -> Value {
         let operation_name = format!("models/{}/operations/{}", self.model, self.local_short_id);
         match self.status {
-            LocalVideoTaskStatus::Completed => json!({
-                "name": operation_name,
-                "done": true,
-                "response": {
-                    "generateVideoResponse": {
-                        "generatedSamples": [
-                            {
-                                "video": {
-                                    "uri": format!("/v1beta/files/aev_{}:download?alt=media", self.local_short_id),
-                                    "mimeType": "video/mp4"
-                                }
-                            }
-                        ]
-                    }
-                }
-            }),
+            LocalVideoTaskStatus::Completed => build_gemini_client_completed_body(
+                &operation_name,
+                &self.local_short_id,
+                Some(&self.metadata),
+            ),
             LocalVideoTaskStatus::Failed | LocalVideoTaskStatus::Expired => json!({
                 "name": operation_name,
                 "done": true,
@@ -284,11 +356,7 @@ impl GeminiVideoTaskSeed {
                     "message": "Video generation failed",
                 }
             }),
-            _ => json!({
-                "name": operation_name,
-                "done": false,
-                "metadata": {},
-            }),
+            _ => build_gemini_client_pending_body(&operation_name, Some(&self.metadata)),
         }
     }
 
@@ -318,17 +386,19 @@ impl GeminiVideoTaskSeed {
             provider_api_format: Some(self.persistence.provider_api_format.clone()),
             format_converted: self.persistence.format_converted,
             model: Some(self.model.clone()),
-            prompt: request_body_string(&self.persistence.original_request_body, "prompt")
+            prompt: gemini_request_prompt(&self.persistence.original_request_body)
                 .or_else(|| Some(String::new())),
             original_request_body: None,
-            duration_seconds: request_body_u32(&self.persistence.original_request_body, "seconds")
-                .or_else(|| {
-                    request_body_u32(&self.persistence.original_request_body, "duration_seconds")
-                }),
-            resolution: request_body_string(&self.persistence.original_request_body, "resolution"),
-            aspect_ratio: request_body_string(
+            duration_seconds: gemini_request_duration_seconds(
                 &self.persistence.original_request_body,
-                "aspect_ratio",
+            ),
+            resolution: gemini_request_param_string(
+                &self.persistence.original_request_body,
+                &["resolution"],
+            ),
+            aspect_ratio: gemini_request_param_string(
+                &self.persistence.original_request_body,
+                &["aspect_ratio", "aspectRatio"],
             ),
             size: request_body_string(&self.persistence.original_request_body, "size"),
             status: self.status.as_database_status(),
@@ -365,6 +435,43 @@ impl GeminiVideoTaskSeed {
             None
         }
     }
+}
+
+fn gemini_request_prompt(body: &Value) -> Option<String> {
+    request_body_string(body, "prompt").or_else(|| {
+        body.get("instances")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .and_then(|item| request_body_string(item, "prompt"))
+    })
+}
+
+fn gemini_request_duration_seconds(body: &Value) -> Option<u32> {
+    request_body_u32(body, "seconds")
+        .or_else(|| request_body_u32(body, "duration_seconds"))
+        .or_else(|| request_body_u32(body, "durationSeconds"))
+        .or_else(|| {
+            body.get("parameters").and_then(|params| {
+                request_body_u32(params, "durationSeconds")
+                    .or_else(|| request_body_u32(params, "duration_seconds"))
+                    .or_else(|| request_body_u32(params, "seconds"))
+            })
+        })
+}
+
+fn gemini_request_param_string(body: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(value) = request_body_string(body, key) {
+            return Some(value);
+        }
+    }
+    let params = body.get("parameters")?;
+    for key in keys {
+        if let Some(value) = request_body_string(params, key) {
+            return Some(value);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

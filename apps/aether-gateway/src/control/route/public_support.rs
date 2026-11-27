@@ -44,6 +44,18 @@ pub(super) fn classify_public_support_route(
             public_models_auth_signature,
             false,
         ))
+    } else if method == http::Method::DELETE
+        && has_single_segment_after_prefix(normalized_path, "/v1/models/")
+        && !is_gemini_models_route(normalized_path)
+        && !is_gemini_operation_route(normalized_path)
+    {
+        Some(classified(
+            "public_support",
+            "models",
+            "delete",
+            public_models_auth_signature,
+            false,
+        ))
     } else if method == http::Method::GET && normalized_path == "/v1beta/models" {
         Some(classified(
             "public_support",

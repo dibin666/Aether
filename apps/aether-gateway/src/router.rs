@@ -190,6 +190,8 @@ fn frontend_path_bypasses_static(path: &str) -> bool {
         || path.starts_with("/openai/v1/videos/")
         || path.starts_with("/v1beta/")
         || path.starts_with("/upload/")
+        || path.starts_with("/v1internal:")
+        || path.starts_with("/ws/")
         || path.starts_with("/_gateway/")
         || path.starts_with("/.well-known/")
         || path.starts_with("/install/")

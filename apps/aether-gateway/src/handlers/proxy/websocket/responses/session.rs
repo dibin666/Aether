@@ -1285,7 +1285,7 @@ fn validate_initial_response_create(event: &Value) -> Result<(), InitialMessageE
         Err("invalid_response_create_stream_id") => {
             return Err(InitialMessageError::InvalidStreamId);
         }
-        Err(_) => return Err(InitialMessageError::UnsupportedStreamId),
+        Err(_) => return Err(InitialMessageError::InvalidStreamId),
     }
     Ok(())
 }
@@ -1906,24 +1906,14 @@ mod tests {
     }
 
     #[test]
-    fn initial_named_stream_is_rejected_before_planning() {
+    fn initial_named_stream_is_accepted_with_valid_lane_id() {
         let initial = json!({
             "type": "response.create",
             "model": "gpt-5.6-sol",
             "stream_id": "main",
             "input": [],
         });
-        assert!(matches!(
-            super::validate_initial_response_create(&initial),
-            Err(super::InitialMessageError::UnsupportedStreamId)
-        ));
-
-        let failure = super::InitialMessageFailure::for_event(
-            super::InitialMessageError::UnsupportedStreamId,
-            None,
-            &initial,
-        );
-        assert_eq!(failure.stream_id.as_deref(), Some("main"));
+        assert!(super::validate_initial_response_create(&initial).is_ok());
     }
 
     #[test]

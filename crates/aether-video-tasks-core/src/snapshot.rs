@@ -1,7 +1,9 @@
 use aether_data_contracts::repository::video_tasks::{StoredVideoTask, UpsertVideoTask};
 use serde_json::{json, Map, Value};
 
-use crate::transport::{gemini_metadata_video_url, gemini_video_metadata};
+use crate::transport::{
+    gemini_metadata_video_url, gemini_video_metadata, sanitize_gemini_video_metadata,
+};
 use crate::types::sanitize_video_task_error_code;
 use crate::{
     local_status_from_stored, non_empty_owned, request_body_string, GeminiVideoTaskSeed,
@@ -133,8 +135,13 @@ impl LocalVideoTaskSnapshot {
                 let previous_error_code = seed.error_code.clone();
                 let error_code =
                     sanitized_error_code_for_status(seed.status, seed.error_code.take());
-                let safe_metadata =
-                    gemini_video_metadata(gemini_metadata_video_url(&seed.metadata).as_deref());
+                let safe_metadata = if seed.metadata.get("response").is_some()
+                    || seed.metadata.get("operationMetadata").is_some()
+                {
+                    sanitize_gemini_video_metadata(&seed.metadata)
+                } else {
+                    gemini_video_metadata(gemini_metadata_video_url(&seed.metadata).as_deref())
+                };
                 let changed = previous_error_code != error_code
                     || seed.error_message.is_some()
                     || seed.metadata != safe_metadata;

@@ -237,12 +237,15 @@
     :key-options="testKeyOptions"
     :selected-key-ids="selectedTestKeyIds"
     :key-options-loading="loadingModelTestKeys"
+    :test-mode-options="testModeOptions"
+    :selected-test-mode="selectedTestMode"
     :start-disabled="!selectedTestEndpoint || !!testRequestHeadersError || !!testRequestBodyError"
     @close="handleTestDialogClose"
     @back="handleTestDialogBack"
     @start="handleStartPendingTest"
     @select-endpoint="handleSelectTestEndpoint"
     @select-model-mapping="handleSelectModelMapping"
+    @select-test-mode="handleSelectTestMode"
     @update:selected-key-ids="handleSelectTestKeyIds"
     @update:request-headers-draft="testRequestHeadersDraft = $event"
     @update:request-body-draft="testRequestBodyDraft = $event"
@@ -276,6 +279,7 @@ import {
   buildDefaultModelTestRequestBody,
   isModelTestableApiFormat,
   listModelTestMappedModelOptions,
+  listModelTestModes,
   modelTestKeySupportsEndpoint,
   normalizeModelTestMappedModelSelection,
   parseModelTestRequestHeadersDraft,
@@ -317,6 +321,7 @@ const testRequestHeadersResetValue = ref('')
 const testRequestBodyDraft = ref('')
 const testRequestBodyResetValue = ref('')
 const selectedTestMappedModelName = ref<string | null>(null)
+const selectedTestMode = ref<string>('default')
 const selectedTestKeyIds = ref<string[]>([])
 const modelTestProviderKeys = ref<EndpointAPIKey[]>([])
 const modelTestKeysLoadedProviderId = ref<string | null>(null)
@@ -342,6 +347,11 @@ const mappedTestModelName = computed(() => {
     : null
 })
 const testModelMappingAvailable = computed(() => testModelMappingOptions.value.length > 0)
+const testModeOptions = computed(() => listModelTestModes(
+  selectedTestEndpoint.value?.api_format,
+  props.provider.provider_type,
+  pendingTestModel.value,
+))
 const providerKeysForModelTest = computed(() => (
   modelTestKeysLoadedProviderId.value === props.provider.id
     ? modelTestProviderKeys.value
@@ -555,9 +565,15 @@ function handleSelectTestEndpoint(endpointId: string) {
   const endpoint = testableEndpoints.value.find(item => item.id === endpointId)
   if (!endpoint) return
   selectedTestEndpoint.value = endpoint
+  selectedTestMode.value = testModeOptions.value[0]?.value ?? 'default'
   syncSelectedTestModelMapping()
   resetTestRequestBodyForSelectedEndpoint()
   pruneSelectedTestKeyIds()
+}
+
+function handleSelectTestMode(mode: string) {
+  selectedTestMode.value = mode || 'default'
+  resetTestRequestBodyForSelectedEndpoint()
 }
 
 function handleSelectModelMapping(modelName: string) {
@@ -607,7 +623,8 @@ async function handleStartPendingTest() {
     endpointId: endpoint.id,
     endpointBaseUrl: endpoint.base_url,
     apiKeyIds: selectedTestKeyIds.value,
-    applyModelMapping: Boolean(mappedTestModelName.value),
+    testMode: selectedTestMode.value,
+    applyModelMapping: true,
     mappedModelName: mappedTestModelName.value ?? undefined,
     requestHeaders,
     requestBody,
@@ -629,6 +646,11 @@ async function testModelConnection(model: Model) {
 
   pendingTestModel.value = model
   selectedTestEndpoint.value = selectPreferredModelTestEndpoint(model, testableEndpoints.value)
+  selectedTestMode.value = listModelTestModes(
+    selectedTestEndpoint.value?.api_format,
+    props.provider.provider_type,
+    model,
+  )[0]?.value ?? 'default'
   const requestedModelName = getModelTestRequestedModelName(model)
   selectedTestMappedModelName.value = null
   selectedTestKeyIds.value = []
@@ -638,6 +660,7 @@ async function testModelConnection(model: Model) {
     requestedModelName,
     selectedTestEndpoint.value?.api_format,
     model,
+    selectedTestMode.value,
   )
   testRequestBodyDraft.value = testRequestBodyResetValue.value
   modelTest.testResult.value = null
@@ -710,6 +733,7 @@ function syncTestRequestBodyModel() {
       modelName,
       selectedTestEndpoint.value?.api_format,
       pendingTestModel.value,
+      selectedTestMode.value,
     )
   const next = syncModelTestRequestBodyDraft(
     testRequestBodyDraft.value,
@@ -729,6 +753,7 @@ function resetTestRequestBodyForSelectedEndpoint() {
     modelName,
     selectedTestEndpoint.value?.api_format,
     pendingTestModel.value,
+    selectedTestMode.value,
   )
   const next = syncModelTestRequestBodyDraft(
     testRequestBodyDraft.value,

@@ -193,6 +193,68 @@ pub fn body_rules_have_enabled_rules(rules: Option<&Value>) -> bool {
         .any(|rule| rule.as_object().is_some_and(body_rule_is_enabled))
 }
 
+pub fn body_rules_apply_to_non_json_upload(
+    rules: Option<&Value>,
+    request_headers: Option<&http::HeaderMap>,
+    content_type: Option<&str>,
+    body_base64: Option<&str>,
+) -> bool {
+    let Some(rules) = rules.and_then(Value::as_array) else {
+        return false;
+    };
+    let form_body = build_non_json_upload_rule_probe(content_type, body_base64);
+    let headers = request_headers.map(ConditionHeaders::Request);
+    rules.iter().any(|rule| {
+        let Some(rule) = rule.as_object() else {
+            return false;
+        };
+        if !body_rule_is_enabled(rule) {
+            return false;
+        }
+        let Some(condition) = rule.get("condition").filter(|value| !value.is_null()) else {
+            return true;
+        };
+        if !condition_is_locally_supported(condition) {
+            return true;
+        }
+        evaluate_local_condition(&form_body, condition, Some(&form_body), headers)
+    })
+}
+
+fn build_non_json_upload_rule_probe(
+    content_type: Option<&str>,
+    body_base64: Option<&str>,
+) -> Value {
+    use base64::Engine as _;
+
+    let mut map = Map::new();
+    let (Some(content_type), Some(encoded)) = (
+        content_type
+            .map(str::trim)
+            .filter(|value| !value.is_empty()),
+        body_base64.map(str::trim).filter(|value| !value.is_empty()),
+    ) else {
+        return Value::Object(map);
+    };
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
+        return Value::Object(map);
+    };
+    let Ok(fields) =
+        crate::formats::shared::multipart::parse_multipart_fields(content_type, &bytes)
+    else {
+        return Value::Object(map);
+    };
+    for field in fields {
+        if field.filename.is_none() {
+            if let Ok(text) = std::str::from_utf8(field.data) {
+                map.entry(field.name.to_string())
+                    .or_insert_with(|| Value::String(text.trim().to_string()));
+            }
+        }
+    }
+    Value::Object(map)
+}
+
 /// Returns the normalized request-header names that can affect enabled body
 /// rules.
 ///

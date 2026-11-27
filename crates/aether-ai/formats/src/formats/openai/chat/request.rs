@@ -160,7 +160,7 @@ fn to_raw_with_namespace_aliases(
     let mut messages = Vec::new();
     for instruction in &canonical.instructions {
         let role = match instruction.role {
-            CanonicalRole::Developer => "system",
+            CanonicalRole::Developer => "developer",
             _ => "system",
         };
         if !instruction.text.trim().is_empty() {

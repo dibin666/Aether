@@ -108,12 +108,59 @@ pub fn resolve_local_video_task_transport(
             resolve_openai_compatible_video_auth(transport)?
         }
         "gemini:video" => {
-            if local_gemini_transport_unsupported_reason_with_network(transport, api_format)
+            if crate::vertex::is_vertex_transport_context(transport) {
+                if crate::vertex::local_vertex_gemini_transport_unsupported_reason_with_network(
+                    transport,
+                )
                 .is_some()
-            {
-                return None;
+                {
+                    return None;
+                }
+                if let Some(auth_config) =
+                    crate::vertex::resolve_local_vertex_service_account_auth_config(transport)
+                {
+                    let version = crate::vertex::resolve_vertex_api_version(
+                        transport.endpoint.config.as_ref(),
+                        &transport.endpoint.base_url,
+                        None,
+                    );
+                    let region = crate::vertex::resolve_vertex_service_account_region(
+                        model_name.as_deref().unwrap_or("veo-3"),
+                        &auth_config,
+                    );
+                    let base = if region == "global" {
+                        crate::vertex::VERTEX_API_KEY_BASE_URL.to_string()
+                    } else {
+                        format!("https://{region}-aiplatform.googleapis.com")
+                    };
+                    let resolved = LocalVideoTaskTransport::from_bridge_input(
+                        LocalVideoTaskTransportBridgeInput {
+                            upstream_base_url: format!("{base}/{version}"),
+                            provider_name: Some(transport.provider.name.clone()),
+                            provider_id: transport.provider.id.clone(),
+                            endpoint_id: transport.endpoint.id.clone(),
+                            key_id: transport.key.id.clone(),
+                            auth_header: "authorization".to_string(),
+                            auth_value: String::new(),
+                            content_type: Some("application/json".to_string()),
+                            model_name,
+                            proxy: resolve_transport_proxy_snapshot(transport),
+                            transport_profile: resolve_transport_profile(transport),
+                            timeouts: resolve_transport_execution_timeouts(transport),
+                        },
+                    );
+                    return Some(resolved);
+                }
+                let auth = resolve_local_gemini_auth(transport)?;
+                auth
+            } else {
+                if local_gemini_transport_unsupported_reason_with_network(transport, api_format)
+                    .is_some()
+                {
+                    return None;
+                }
+                resolve_local_gemini_auth(transport)?
             }
-            resolve_local_gemini_auth(transport)?
         }
         _ => return None,
     };
@@ -147,7 +194,18 @@ pub fn video_create_transport_unsupported_reason(
             local_standard_transport_unsupported_reason_with_network(transport, api_format)
         }
         ProviderVideoCreateFamily::Gemini => {
-            local_gemini_transport_unsupported_reason_with_network(transport, api_format)
+            if local_gemini_transport_unsupported_reason_with_network(transport, api_format)
+                .is_some()
+                && !(crate::vertex::is_vertex_transport_context(transport)
+                    && crate::vertex::local_vertex_gemini_transport_unsupported_reason_with_network(
+                        transport,
+                    )
+                    .is_none())
+            {
+                local_gemini_transport_unsupported_reason_with_network(transport, api_format)
+            } else {
+                None
+            }
         }
     }
 }
@@ -244,11 +302,40 @@ pub fn build_video_create_upstream_url(
             request_query,
             &[],
         ),
-        ProviderVideoCreateFamily::Gemini => build_gemini_video_predict_long_running_url(
-            &transport.endpoint.base_url,
-            mapped_model,
-            request_query,
-        ),
+        ProviderVideoCreateFamily::Gemini => {
+            let api_version = crate::vertex::resolve_vertex_api_version(
+                transport.endpoint.config.as_ref(),
+                &transport.endpoint.base_url,
+                request_query,
+            );
+            if let Some(auth) = crate::vertex::resolve_local_vertex_api_key_query_auth(transport) {
+                return crate::vertex::build_vertex_api_key_google_model_url_with_version(
+                    mapped_model,
+                    "predictLongRunning",
+                    false,
+                    &auth.value,
+                    api_version,
+                    request_query,
+                );
+            }
+            if let Some(auth_config) =
+                crate::vertex::resolve_local_vertex_service_account_auth_config(transport)
+            {
+                return crate::vertex::build_vertex_service_account_google_model_url_with_version(
+                    mapped_model,
+                    "predictLongRunning",
+                    false,
+                    &auth_config,
+                    api_version,
+                    request_query,
+                );
+            }
+            build_gemini_video_predict_long_running_url(
+                &transport.endpoint.base_url,
+                mapped_model,
+                request_query,
+            )
+        }
     }
 }
 

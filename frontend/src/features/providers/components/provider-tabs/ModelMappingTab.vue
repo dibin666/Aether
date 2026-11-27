@@ -345,10 +345,13 @@
     :key-options="testKeyOptions"
     :selected-key-ids="selectedTestKeyIds"
     :key-options-loading="loadingTestKeys"
+    :test-mode-options="testModeOptions"
+    :selected-test-mode="selectedTestMode"
     :start-disabled="loadingTestKeys || !selectedTestEndpoint || !!testRequestHeadersError || !!testRequestBodyError"
     @close="handleTestDialogClose"
     @back="handleTestDialogBack"
     @select-endpoint="handleSelectTestEndpoint"
+    @select-test-mode="handleSelectTestMode"
     @start="handleStartMappingTest"
     @update:request-headers-draft="testRequestHeadersDraft = $event"
     @update:request-body-draft="testRequestBodyDraft = $event"
@@ -390,6 +393,7 @@ import {
   buildDefaultModelTestRequestHeaders,
   buildDefaultModelTestRequestBody,
   isModelTestableApiFormat,
+  listModelTestModes,
   modelTestMappingScopeMatchesEndpoint,
   modelTestKeySupportsEndpoint,
   parseModelTestRequestHeadersDraft,
@@ -454,7 +458,13 @@ const testingModelName = ref<string | null>(null)
 const testingSourceModel = ref<Model | null>(null)
 const preselectedModelId = ref<string | null>(null)
 const selectedTestEndpoint = ref<ProviderEndpoint | null>(null)
+const selectedTestMode = ref<string>('default')
 const selectedTestKeyIds = ref<string[]>([])
+const testModeOptions = computed(() => listModelTestModes(
+  selectedTestEndpoint.value?.api_format,
+  props.provider.provider_type,
+  testingSourceModel.value,
+))
 const testKeys = ref<EndpointAPIKey[] | null>(null)
 const loadingTestKeys = ref(false)
 let testKeysLoadVersion = 0
@@ -859,7 +869,13 @@ function handleSelectTestEndpoint(endpointId: string) {
   const endpoint = selectableTestEndpoints.value.find(item => item.id === endpointId)
   if (!endpoint) return
   selectedTestEndpoint.value = endpoint
+  selectedTestMode.value = testModeOptions.value[0]?.value ?? 'default'
   pruneSelectedTestKeyIds()
+  syncMappingTestRequestBody()
+}
+
+function handleSelectTestMode(mode: string) {
+  selectedTestMode.value = mode || 'default'
   syncMappingTestRequestBody()
 }
 
@@ -900,6 +916,11 @@ function runMappingTest(
     testingSourceModel.value,
     endpoints,
   )
+  selectedTestMode.value = listModelTestModes(
+    selectedTestEndpoint.value?.api_format,
+    props.provider.provider_type,
+    testingSourceModel.value,
+  )[0]?.value ?? 'default'
   testRequestHeadersResetValue.value = buildDefaultModelTestRequestHeaders()
   testRequestHeadersDraft.value = testRequestHeadersResetValue.value
   resetMappingTestRequestBody()
@@ -912,6 +933,7 @@ function resetMappingTestRequestBody() {
     testingModelName.value,
     selectedTestEndpoint.value?.api_format,
     testingSourceModel.value,
+    selectedTestMode.value,
   )
   testRequestBodyDraft.value = testRequestBodyResetValue.value
 }
@@ -923,6 +945,7 @@ function syncMappingTestRequestBody() {
     testingModelName.value,
     selectedTestEndpoint.value?.api_format,
     testingSourceModel.value,
+    selectedTestMode.value,
   )
   const next = syncModelTestRequestBodyDraft(
     testRequestBodyDraft.value,
@@ -965,6 +988,7 @@ async function handleStartMappingTest() {
     endpointId: endpoint.id,
     endpointBaseUrl: endpoint.base_url,
     apiKeyIds: selectedTestKeyIds.value,
+    testMode: selectedTestMode.value,
     requestHeaders,
     requestBody,
   })

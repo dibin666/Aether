@@ -21,6 +21,7 @@ pub use body::{
 pub use follow_up::{
     build_video_follow_up_report_context, resolve_follow_up_auth, VideoFollowUpReportContextInput,
 };
+pub use gemini::build_gemini_operation_payload_from_stored_task;
 pub use gemini::map_gemini_stored_task_to_read_response;
 pub use openai::map_openai_stored_task_to_read_response;
 pub use path::{

@@ -735,6 +735,7 @@ fn embedding_response_namespace_for_api_format(api_format: &str) -> Option<&'sta
     match aether_ai_formats::normalize_api_format_alias(api_format).as_str() {
         "openai:embedding" => Some("openai"),
         "jina:embedding" => Some("jina"),
+        "doubao:embedding" => Some("doubao"),
         "gemini:embedding" => Some("gemini"),
         "aliyun:multimodal_embedding" => Some("aliyun"),
         _ => None,
@@ -1275,6 +1276,7 @@ fn try_aggregate_standard_chat_stream_sync_response(
         }
         "claude:messages" => try_aggregate_claude_stream_sync_response(body),
         "gemini:generate_content" => try_aggregate_gemini_stream_sync_response(body),
+        "gemini:interactions" => try_aggregate_gemini_interactions_stream_sync_response(body),
         _ => Ok(None),
     }
 }
@@ -3671,6 +3673,159 @@ pub fn aggregate_gemini_stream_sync_response(body: &[u8]) -> Option<Value> {
     try_aggregate_gemini_stream_sync_response(body)
         .ok()
         .flatten()
+}
+
+/// Aggregate Gemini Interactions SSE (`event: interaction.*` / `content.*`) into a single Interaction JSON object.
+pub fn aggregate_gemini_interactions_stream_sync_response(body: &[u8]) -> Option<Value> {
+    try_aggregate_gemini_interactions_stream_sync_response(body)
+        .ok()
+        .flatten()
+}
+
+fn try_aggregate_gemini_interactions_stream_sync_response(
+    body: &[u8],
+) -> Result<Option<Value>, AiSurfaceFinalizeError> {
+    let Some(events) = parse_stream_json_events(body) else {
+        return Ok(None);
+    };
+    if events.is_empty() {
+        return Ok(None);
+    }
+
+    let mut interaction = Map::new();
+    let mut outputs_by_index: BTreeMap<usize, Map<String, Value>> = BTreeMap::new();
+    let mut saw_interaction_event = false;
+
+    for event in &events {
+        let Some(event_obj) = event.as_object() else {
+            return Ok(None);
+        };
+        if let Some(err) = event_obj.get("error") {
+            let mut out = Map::new();
+            out.insert("error".to_string(), err.clone());
+            return Ok(Some(Value::Object(out)));
+        }
+
+        if let Some(inner) = event_obj.get("interaction").and_then(Value::as_object) {
+            saw_interaction_event = true;
+            for (k, v) in inner {
+                if k == "outputs" {
+                    if let Some(arr) = v.as_array().filter(|arr| !arr.is_empty()) {
+                        for (idx, item) in arr.iter().enumerate() {
+                            if let Some(obj) = item.as_object() {
+                                outputs_by_index.insert(idx, obj.clone());
+                            }
+                        }
+                    }
+                }
+                interaction.insert(k.clone(), v.clone());
+            }
+        } else if event_obj.get("outputs").and_then(Value::as_array).is_some()
+            || (event_obj.contains_key("id") && event_obj.contains_key("status"))
+        {
+            saw_interaction_event = true;
+            for (k, v) in event_obj {
+                interaction.insert(k.clone(), v.clone());
+            }
+        }
+
+        let event_type = event_obj
+            .get("event_type")
+            .or_else(|| event_obj.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let index = event_obj
+            .get("index")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(0);
+
+        match event_type {
+            "content.start" => {
+                saw_interaction_event = true;
+                if let Some(content) = event_obj.get("content").and_then(Value::as_object) {
+                    outputs_by_index.insert(index, content.clone());
+                }
+            }
+            "content.delta" => {
+                saw_interaction_event = true;
+                if let Some(delta) = event_obj.get("delta").and_then(Value::as_object) {
+                    let entry = outputs_by_index.entry(index).or_default();
+                    let delta_type = delta
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if delta_type == "text" || delta.get("text").and_then(Value::as_str).is_some() {
+                        entry
+                            .entry("type".to_string())
+                            .or_insert_with(|| Value::String("text".to_string()));
+                        let existing = entry
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let piece = delta
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        entry.insert(
+                            "text".to_string(),
+                            Value::String(format!("{existing}{piece}")),
+                        );
+                    } else if delta_type == "thought"
+                        || delta.get("thought").and_then(Value::as_str).is_some()
+                    {
+                        entry
+                            .entry("type".to_string())
+                            .or_insert_with(|| Value::String("thought".to_string()));
+                        let existing = entry
+                            .get("thought")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let piece = delta
+                            .get("thought")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        entry.insert(
+                            "thought".to_string(),
+                            Value::String(format!("{existing}{piece}")),
+                        );
+                    } else if let Some(sig) = delta.get("signature").and_then(Value::as_str) {
+                        entry.insert("signature".to_string(), Value::String(sig.to_string()));
+                    } else {
+                        for (k, v) in delta {
+                            entry.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            "content.stop"
+            | "interaction.start"
+            | "interaction.complete"
+            | "interaction.status_update" => {
+                saw_interaction_event = true;
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_interaction_event {
+        return Ok(None);
+    }
+    if !outputs_by_index.is_empty()
+        && interaction
+            .get("outputs")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    {
+        interaction.insert(
+            "outputs".to_string(),
+            Value::Array(outputs_by_index.into_values().map(Value::Object).collect()),
+        );
+    }
+    if interaction.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Value::Object(interaction)))
 }
 
 fn try_aggregate_gemini_stream_sync_response(

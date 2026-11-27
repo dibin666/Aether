@@ -25,13 +25,7 @@ export type ModelTestKeySource = {
   oauth_managed?: boolean | null
 }
 
-const MODEL_TEST_UNSUPPORTED_API_FORMATS = new Set([
-  'openai:realtime',
-  'codex:live',
-  'openai:video',
-  'gemini:video',
-  'gemini:files',
-])
+const MODEL_TEST_UNSUPPORTED_API_FORMATS = new Set<string>([])
 
 const MODEL_TEST_OAUTH_INHERITS_PROVIDER_FORMATS = new Set([
   'claude_code',
@@ -41,13 +35,27 @@ const MODEL_TEST_OAUTH_INHERITS_PROVIDER_FORMATS = new Set([
   'vertex_ai',
   'antigravity',
   'kiro',
+  'grok',
+  'windsurf',
   'xai',
 ])
 
 const MODEL_TEST_BEARER_INHERITS_PROVIDER_FORMATS = new Set([
   'chatgpt_web',
+  'grok',
+  'kiro',
+  'windsurf',
   'xai',
 ])
+
+const MODEL_TEST_SERVICE_ACCOUNT_INHERITS_PROVIDER_FORMATS = new Set([
+  'vertex_ai',
+])
+
+export type ModelTestModeOption = {
+  value: string
+  label: string
+}
 
 const MODEL_TEST_DIAGNOSTIC_LABELS: Record<string, string> = {
   get key_model_not_allowed() { return t('ui.skippedThisKeyDoesNotAllowTheCurrentModel') },
@@ -110,8 +118,65 @@ function modelTestKeyInheritsProviderFormats(
     return true
   }
 
+  if (
+    authType === 'service_account'
+    && MODEL_TEST_SERVICE_ACCOUNT_INHERITS_PROVIDER_FORMATS.has(normalizedProviderType)
+  ) {
+    return true
+  }
+
   return authType === 'bearer'
     && MODEL_TEST_BEARER_INHERITS_PROVIDER_FORMATS.has(normalizedProviderType)
+}
+
+export function listModelTestModes(
+  apiFormat: string | null | undefined,
+  providerType?: string | null,
+  model?: ModelTestImageSource | null,
+): ModelTestModeOption[] {
+  const normalized = normalizeApiFormatAlias(apiFormat ?? '')
+  const normalizedProvider = providerType?.trim().toLowerCase() ?? ''
+
+  if (normalized === 'openai:responses') {
+    return [
+      { value: 'default', label: 'HTTP /v1/responses' },
+      { value: 'websocket', label: 'WebSocket' },
+      { value: 'trace_summarize', label: 'Memories Trace Summarize' },
+    ]
+  }
+  if (normalized === 'claude:messages') {
+    return [
+      { value: 'default', label: 'POST /v1/messages' },
+      { value: 'count_tokens', label: 'POST /v1/messages/count_tokens' },
+    ]
+  }
+  if (normalized === 'openai:image') {
+    const capability = getOpenAiImageModelTestCapability(model)
+    const options: ModelTestModeOption[] = []
+    if (!capability || capability.supports_generation !== false) {
+      options.push({ value: 'default', label: 'Generations' })
+    }
+    if (!capability ? normalizedProvider !== 'grok' : capability.supports_edit === true) {
+      options.push({ value: 'edit', label: 'Edits' })
+    }
+    return options
+  }
+  if (normalized === 'gemini:files') {
+    return [
+      { value: 'default', label: 'List Files' },
+      { value: 'upload', label: 'Upload Test File' },
+    ]
+  }
+  if (normalized === 'gemini:generate_content' && normalizedProvider === 'antigravity') {
+    return [
+      { value: 'default', label: 'generateContent' },
+      { value: 'load_code_assist', label: 'v1internal:loadCodeAssist' },
+      { value: 'fetch_available_models', label: 'v1internal:fetchAvailableModels' },
+      { value: 'retrieve_user_quota', label: 'v1internal:retrieveUserQuota' },
+    ]
+  }
+
+  return []
 }
 
 export function selectPreferredModelTestEndpoint<T extends ModelTestEndpointSource>(

@@ -18,6 +18,7 @@ export {
   getOpenAiImageModelTestMaxGenerationCount,
   isModelTestableApiFormat,
   isModelTestableEndpoint,
+  listModelTestModes,
   modelTestKeySupportsEndpoint,
   selectPreferredModelTestEndpoint,
 } from './model-test-capabilities'
@@ -25,6 +26,7 @@ export type {
   ModelTestEndpointSource,
   ModelTestImageSource,
   ModelTestKeySource,
+  ModelTestModeOption,
 } from './model-test-capabilities'
 export {
   extractModelTestImagePreviews,
@@ -160,12 +162,16 @@ export function buildExactModelMappingTestRequest(
   }
 }
 
+const DEFAULT_MODEL_TEST_PNG_DATA_URL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRX0AAAAASUVORK5CYII='
+
 export function buildDefaultModelTestRequestBody(
   modelName: string,
   apiFormat?: string | null,
   model?: ModelTestImageSource | null,
+  testMode?: string | null,
 ): string {
   const normalizedApiFormat = normalizeApiFormatAlias(apiFormat ?? '')
+  const normalizedTestMode = testMode?.trim().toLowerCase() || 'default'
 
   if (normalizedApiFormat === 'aliyun:multimodal_embedding') {
     return JSON.stringify({
@@ -214,12 +220,59 @@ export function buildDefaultModelTestRequestBody(
     }, null, 2)
   }
   if (normalizedApiFormat === 'openai:image') {
+    if (normalizedTestMode === 'edit') {
+      return JSON.stringify({
+        model: modelName,
+        prompt: DEFAULT_MODEL_TEST_MESSAGE,
+        image: DEFAULT_MODEL_TEST_PNG_DATA_URL,
+        n: 1,
+        size: '1024x1024',
+      }, null, 2)
+    }
     return JSON.stringify({
       model: modelName,
       prompt: DEFAULT_MODEL_TEST_MESSAGE,
       n: 1,
       size: '1024x1024',
       stream: true,
+    }, null, 2)
+  }
+
+  if (normalizedApiFormat === 'openai:video') {
+    return JSON.stringify({
+      model: modelName,
+      prompt: DEFAULT_MODEL_TEST_MESSAGE,
+      seconds: '4',
+    }, null, 2)
+  }
+
+  if (normalizedApiFormat === 'gemini:video') {
+    return JSON.stringify({
+      instances: [{ prompt: DEFAULT_MODEL_TEST_MESSAGE }],
+      parameters: { aspectRatio: '16:9' },
+    }, null, 2)
+  }
+
+  if (normalizedApiFormat === 'gemini:files') {
+    if (normalizedTestMode === 'upload') {
+      return JSON.stringify({
+        action: 'upload',
+        filename: 'aether-model-test.txt',
+        content_type: 'text/plain',
+      }, null, 2)
+    }
+    return JSON.stringify({
+      action: 'list',
+      pageSize: 5,
+    }, null, 2)
+  }
+
+  if (normalizedApiFormat === 'openai:realtime' || normalizedApiFormat === 'codex:live') {
+    return JSON.stringify({
+      type: 'session.update',
+      session: {
+        model: modelName,
+      },
     }, null, 2)
   }
 
@@ -281,20 +334,95 @@ export function buildDefaultModelTestRequestBody(
     }, null, 2)
   }
 
-  if (normalizedApiFormat === 'openai:responses' && modelSupportsImageGeneration(model)) {
+  if (normalizedApiFormat === 'openai:responses:compact') {
     return JSON.stringify({
       model: modelName,
       input: DEFAULT_MODEL_TEST_MESSAGE,
-      tools: [
-        {
+    }, null, 2)
+  }
+
+  if (normalizedApiFormat === 'openai:responses') {
+    if (normalizedTestMode === 'websocket') {
+      return JSON.stringify({
+        type: 'response.create',
+        model: modelName,
+        input: DEFAULT_MODEL_TEST_MESSAGE,
+      }, null, 2)
+    }
+    if (normalizedTestMode === 'trace_summarize') {
+      return JSON.stringify({
+        model: modelName,
+        traces: [
+          {
+            messages: [
+              {
+                role: 'user',
+                content: DEFAULT_MODEL_TEST_MESSAGE,
+              },
+            ],
+          },
+        ],
+      }, null, 2)
+    }
+    if (modelSupportsImageGeneration(model)) {
+      return JSON.stringify({
+        model: modelName,
+        input: DEFAULT_MODEL_TEST_MESSAGE,
+        tools: [
+          {
+            type: 'image_generation',
+            size: '1024x1024',
+            output_format: 'png',
+          },
+        ],
+        tool_choice: {
           type: 'image_generation',
-          size: '1024x1024',
-          output_format: 'png',
+        },
+        stream: true,
+      }, null, 2)
+    }
+    return JSON.stringify({
+      model: modelName,
+      input: DEFAULT_MODEL_TEST_MESSAGE,
+      max_output_tokens: 64,
+      stream: true,
+    }, null, 2)
+  }
+
+  if (normalizedApiFormat === 'claude:messages' && normalizedTestMode === 'count_tokens') {
+    return JSON.stringify({
+      model: modelName,
+      messages: [
+        {
+          role: 'user',
+          content: DEFAULT_MODEL_TEST_MESSAGE,
         },
       ],
-      tool_choice: {
-        type: 'image_generation',
-      },
+    }, null, 2)
+  }
+
+  if (normalizedApiFormat === 'gemini:generate_content') {
+    if (normalizedTestMode === 'load_code_assist') {
+      return JSON.stringify({
+        metadata: {
+          ideType: 'IDE_UNSPECIFIED',
+          platform: 'PLATFORM_UNSPECIFIED',
+          pluginType: 'GEMINI',
+        },
+      }, null, 2)
+    }
+    if (normalizedTestMode === 'fetch_available_models' || normalizedTestMode === 'retrieve_user_quota') {
+      return JSON.stringify({}, null, 2)
+    }
+    return JSON.stringify({
+      model: modelName,
+      messages: [
+        {
+          role: 'user',
+          content: DEFAULT_MODEL_TEST_MESSAGE,
+        },
+      ],
+      max_tokens: 1024,
       stream: true,
     }, null, 2)
   }

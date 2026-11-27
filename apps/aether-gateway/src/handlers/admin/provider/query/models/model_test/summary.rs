@@ -41,6 +41,9 @@ pub(super) fn provider_query_test_attempt_payload(
         "status": execution.status,
         "skip_reason": execution.skip_reason,
         "error_message": provider_query_error_projection(execution),
+        "error_code": provider_query_safe_error_code(execution),
+        "error_type": provider_query_safe_error_type(execution),
+        "error_category": provider_query_error_category(execution),
         "status_code": execution.status_code,
         "latency_ms": execution.latency_ms,
         "request_url": admin_secret_safe_url(Some(&execution.request_url)),
@@ -59,6 +62,76 @@ pub(super) fn provider_query_error_projection(
             .status_code
             .map(|status| format!("HTTP {status}"))
             .unwrap_or_else(|| "Provider request failed".to_string())
+    })
+}
+
+fn provider_query_safe_error_identifier(
+    execution: &ProviderQueryExecutionOutcome,
+    pointers: &[&str],
+) -> Option<String> {
+    if execution.status != "failed" {
+        return None;
+    }
+    let response_body = execution.response_body.as_ref()?;
+    let mut sensitive_values = BTreeSet::new();
+    provider_query_collect_sensitive_url_values(&execution.request_url, &mut sensitive_values);
+    for value in execution.request_headers.values() {
+        provider_query_insert_sensitive_value(&mut sensitive_values, value);
+    }
+    for value in execution.response_headers.values() {
+        provider_query_insert_sensitive_value(&mut sensitive_values, value);
+    }
+    provider_query_collect_sensitive_field_values(&execution.request_body, &mut sensitive_values);
+    provider_query_collect_sensitive_field_values(response_body, &mut sensitive_values);
+
+    for pointer in pointers {
+        let Some(value) = response_body.pointer(pointer) else {
+            continue;
+        };
+        if let Some(code) = value.as_i64() {
+            return Some(code.to_string());
+        }
+        let Some(raw) = value.as_str().map(str::trim).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        if raw.len() <= 64
+            && raw
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+            && !provider_query_string_contains_sensitive_material(raw, &sensitive_values)
+        {
+            return Some(raw.to_string());
+        }
+    }
+    None
+}
+
+fn provider_query_safe_error_code(execution: &ProviderQueryExecutionOutcome) -> Option<String> {
+    provider_query_safe_error_identifier(
+        execution,
+        &["/error/code", "/code", "/error_code", "/error/status"],
+    )
+}
+
+fn provider_query_safe_error_type(execution: &ProviderQueryExecutionOutcome) -> Option<String> {
+    provider_query_safe_error_identifier(execution, &["/error/type", "/type", "/error_type"])
+}
+
+fn provider_query_error_category(
+    execution: &ProviderQueryExecutionOutcome,
+) -> Option<&'static str> {
+    if execution.status != "failed" {
+        return None;
+    }
+    Some(match execution.status_code {
+        None => "network_or_transport",
+        Some(401 | 403) => "authentication",
+        Some(404) => "not_found",
+        Some(408 | 504) => "timeout",
+        Some(429) => "rate_limit",
+        Some(400 | 422) => "invalid_request",
+        Some(500..=599) => "upstream_server",
+        Some(_) => "upstream_http",
     })
 }
 

@@ -60,6 +60,24 @@ pub fn finalize_openai_provider_request_with_codex_model_capabilities_and_reason
         model_capabilities,
         reasoning_replay_policy,
         false,
+        false,
+    )
+}
+
+pub fn finalize_openai_provider_request_with_codex_model_capabilities_and_reasoning_replay_policy_with_search_passthrough(
+    body: &mut Value,
+    finalization: OpenAiProviderRequestFinalization<'_>,
+    model_capabilities: Option<&super::responses::codex::CodexResponsesModelCapabilities>,
+    reasoning_replay_policy: super::responses::OpenAiResponsesReasoningReplayPolicy,
+    search_passthrough_extra: bool,
+) -> Result<(), OpenAiProviderRequestContractViolation> {
+    finalize_openai_provider_request_with_codex_model_capabilities_and_reasoning_replay_policy_inner(
+        body,
+        finalization,
+        model_capabilities,
+        reasoning_replay_policy,
+        false,
+        search_passthrough_extra,
     )
 }
 
@@ -75,6 +93,7 @@ pub fn finalize_openai_provider_request_with_codex_model_capabilities_and_reason
         model_capabilities,
         reasoning_replay_policy,
         true,
+        false,
     )
 }
 
@@ -84,6 +103,7 @@ fn finalize_openai_provider_request_with_codex_model_capabilities_and_reasoning_
     model_capabilities: Option<&super::responses::codex::CodexResponsesModelCapabilities>,
     reasoning_replay_policy: super::responses::OpenAiResponsesReasoningReplayPolicy,
     websocket_continuation: bool,
+    search_passthrough_extra: bool,
 ) -> Result<(), OpenAiProviderRequestContractViolation> {
     let is_codex_reasoning_endpoint = finalization
         .provider_type
@@ -163,7 +183,11 @@ fn finalize_openai_provider_request_with_codex_model_capabilities_and_reasoning_
         finalization.upstream_is_stream,
         finalization.require_body_stream_field,
     );
-    super::search::apply_openai_search_request_projection(body, finalization.provider_api_format);
+    super::search::apply_openai_search_request_projection_with_passthrough(
+        body,
+        finalization.provider_api_format,
+        search_passthrough_extra,
+    );
     let provider_model = body
         .get("model")
         .and_then(Value::as_str)

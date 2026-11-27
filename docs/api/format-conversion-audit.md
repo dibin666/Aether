@@ -1,6 +1,6 @@
 # Format Conversion Audit
 
-Last audited: 2026-06-03
+Last audited: 2026-11-26
 
 This audit tracks `source format -> Canonical -> target format` behavior. It is intentionally stricter than historical best-effort conversion.
 

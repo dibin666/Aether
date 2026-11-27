@@ -28,7 +28,7 @@ use crate::{AppState, GatewayError};
 
 use super::audit::{RealtimeSessionAudit, RealtimeSessionDisposition, RealtimeSessionTerminal};
 use super::planner::{plan_realtime_candidate, PlannedRealtimeCandidate};
-use super::protocol::{error_event, model_from_query, RealtimeUsageObserver};
+use super::protocol::{error_event, parse_realtime_ws_target, RealtimeUsageObserver};
 
 const REALTIME_LOG_TARGET: &str = "aether_gateway::handlers::proxy::realtime_ws";
 const REALTIME_CONNECTION_LOG_SPEC: WebSocketConnectionLogSpec = WebSocketConnectionLogSpec {
@@ -79,13 +79,13 @@ pub(super) async fn prepare_realtime_websocket(
 ) -> Result<PreparedRealtimeWebSocket, RealtimeWebSocketPreflightRejection> {
     if !realtime_usage_accounting_is_safe(context) {
         return Err(rejection(
-            StatusCode::NOT_IMPLEMENTED,
-            "Realtime WebSocket is unavailable for finite-balance keys until session usage settlement is enabled",
+            StatusCode::PAYMENT_REQUIRED,
+            "Insufficient balance for Realtime WebSocket session",
         ));
     }
-    let client_model = model_from_query(context.uri.query())
+    let ws_target = parse_realtime_ws_target(context.uri.query())
         .map_err(|error| rejection(StatusCode::BAD_REQUEST, error.client_message()))?;
-    let candidate = plan_realtime_candidate(state, context, client_model.as_str())
+    let candidate = plan_realtime_candidate(state, context, &ws_target)
         .await
         .map_err(|error| {
             warn!(
@@ -537,7 +537,7 @@ fn realtime_usage_accounting_is_safe(context: &WebSocketRequestContext) -> bool 
         .decision
         .auth_context
         .as_ref()
-        .is_some_and(|auth| auth.balance_remaining.is_none())
+        .is_some_and(|auth| auth.balance_remaining.is_none_or(|balance| balance > 0.0))
 }
 
 fn rejection(

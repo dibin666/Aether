@@ -164,7 +164,16 @@ pub fn convert_request(
 ) -> Result<Value, FormatError> {
     let source = parse_format(source_format)?;
     let target = parse_format(target_format)?;
-    let expanded_body = if source == FormatId::OpenAiResponses && target == FormatId::OpenAiChat {
+    let expanded_body = if matches!(
+        source,
+        FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact
+    ) && !matches!(
+        target,
+        FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact
+    ) && body
+        .get("previous_response_id")
+        .is_some_and(|value| !value.is_null())
+    {
         Some(
             openai_responses::history::expand_previous_response_for_chat(
                 body,
@@ -946,7 +955,13 @@ fn validate_openai_responses_message_item_provenance(
                     "Responses message item provenance fields are not an object",
                 );
             };
-            if let Some(field) = fields.keys().next() {
+            if let Some(field) = fields.keys().find(|key| {
+                !(*key == "phase"
+                    && fields
+                        .get("phase")
+                        .and_then(Value::as_str)
+                        .is_some_and(|phase| matches!(phase, "commentary" | "final_answer")))
+            }) {
                 return openai_responses_lossy_response(
                     source,
                     target,
@@ -1195,16 +1210,20 @@ fn standard_request_root_field_is_audited(source: FormatId, key: &str) -> bool {
         ),
         FormatId::ClaudeMessages => matches!(
             key,
-            "cache_control"
+            "betas"
+                | "cache_control"
                 | "container"
                 | "context_management"
                 | "inference_geo"
                 | "max_tokens"
+                | "mcp_servers"
                 | "messages"
                 | "metadata"
                 | "model"
                 | "output_config"
+                | "output_format"
                 | "service_tier"
+                | "speed"
                 | "stop_sequences"
                 | "stream"
                 | "system"
@@ -1222,6 +1241,7 @@ fn standard_request_root_field_is_audited(source: FormatId, key: &str) -> bool {
                 | "contents"
                 | "generationConfig"
                 | "generation_config"
+                | "labels"
                 | "model"
                 | "safetySettings"
                 | "safety_settings"
@@ -1682,6 +1702,8 @@ fn validate_request_extension_namespace(
         for key in object.keys() {
             if openai_responses_custom_tool_key_is_cross_format_safe(
                 source, target, location, namespace, object, key,
+            ) || openai_responses_message_phase_is_cross_format_safe(
+                source, location, namespace, object, key,
             ) || request_extension_key_is_cross_format_safe(
                 source, target, location, namespace, key,
             ) {
@@ -1720,6 +1742,25 @@ fn openai_responses_custom_tool_key_is_cross_format_safe(
         .and_then(Value::as_str)
         .is_some_and(|tool_type| tool_type.eq_ignore_ascii_case("custom"))
         && matches!(key, "type" | "name" | "description" | "format" | "custom")
+}
+
+fn openai_responses_message_phase_is_cross_format_safe(
+    source: FormatId,
+    location: &str,
+    namespace: &str,
+    extension: &Map<String, Value>,
+    key: &str,
+) -> bool {
+    matches!(
+        source,
+        FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact
+    ) && location == "messages[]"
+        && matches!(namespace, "openai_responses" | "openai_cli")
+        && key == "phase"
+        && extension
+            .get("phase")
+            .and_then(Value::as_str)
+            .is_some_and(|phase| matches!(phase, "commentary" | "final_answer"))
 }
 
 fn request_extension_key_is_cross_format_safe(
@@ -1897,7 +1938,7 @@ fn thinking_extension_key_is_cross_format_safe(
             FormatId::ClaudeMessages,
             _,
             "claude",
-            "type" | "budget_tokens" | "output_config",
+            "type" | "budget_tokens" | "output_config" | "display",
         ) | (
             FormatId::ClaudeMessages,
             FormatId::OpenAiChat | FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact,
@@ -2223,7 +2264,7 @@ fn validate_embedding_request_conversion(
     validate_no_cross_format_embedding_extensions(source, target, embedding)?;
     match target {
         FormatId::OpenAiEmbedding => validate_openai_embedding_target(source, target, embedding),
-        FormatId::JinaEmbedding => validate_text_embedding_target(source, target, embedding, true),
+        FormatId::JinaEmbedding => validate_jina_embedding_target(source, target, embedding),
         FormatId::GeminiEmbedding => validate_gemini_embedding_target(source, target, embedding),
         FormatId::DoubaoEmbedding => validate_doubao_embedding_target(source, target, embedding),
         FormatId::AliyunMultimodalEmbedding => {
@@ -2352,7 +2393,33 @@ fn validate_gemini_embedding_target(
     target: FormatId,
     embedding: &crate::protocol::canonical::CanonicalEmbeddingRequest,
 ) -> Result<(), FormatError> {
-    validate_text_embedding_target(source, target, embedding, true)?;
+    if matches!(
+        embedding.input,
+        CanonicalEmbeddingInput::TokenArray(_) | CanonicalEmbeddingInput::TokenArrayArray(_)
+    ) {
+        return lossy_embedding_field(
+            source,
+            target,
+            "input",
+            "Gemini embeddings do not support token-array input",
+        );
+    }
+    if embedding.encoding_format.is_some() {
+        return lossy_embedding_field(
+            source,
+            target,
+            "encoding_format",
+            "target embedding format has no encoding_format field",
+        );
+    }
+    if embedding.user.is_some() {
+        return lossy_embedding_field(
+            source,
+            target,
+            "user",
+            "target embedding format has no user field",
+        );
+    }
     if embedding.parameters.is_some() {
         return lossy_embedding_field(
             source,
@@ -2363,6 +2430,35 @@ fn validate_gemini_embedding_target(
     }
     if let Some(task) = embedding.task.as_deref() {
         validate_gemini_embedding_task_type(task)?;
+    }
+    Ok(())
+}
+
+fn validate_jina_embedding_target(
+    source: FormatId,
+    target: FormatId,
+    embedding: &crate::protocol::canonical::CanonicalEmbeddingRequest,
+) -> Result<(), FormatError> {
+    if let CanonicalEmbeddingInput::Multimodal(items) = &embedding.input {
+        if items
+            .iter()
+            .any(|item| item.video.is_some() || item.audio.is_some() || item.multi_images.is_some())
+        {
+            return lossy_embedding_field(
+                source,
+                target,
+                "input",
+                "Jina multimodal embeddings only support text, image, and pdf inputs",
+            );
+        }
+    }
+    if embedding.user.is_some() {
+        return lossy_embedding_field(
+            source,
+            target,
+            "user",
+            "target embedding format has no user field",
+        );
     }
     Ok(())
 }
@@ -2399,7 +2495,48 @@ fn validate_doubao_embedding_target(
     target: FormatId,
     embedding: &crate::protocol::canonical::CanonicalEmbeddingRequest,
 ) -> Result<(), FormatError> {
-    validate_text_embedding_target(source, target, embedding, false)?;
+    match &embedding.input {
+        CanonicalEmbeddingInput::String(_) | CanonicalEmbeddingInput::StringArray(_) => {
+            validate_text_embedding_target(source, target, embedding, false)?;
+        }
+        CanonicalEmbeddingInput::Multimodal(items) => {
+            if items
+                .iter()
+                .any(|item| item.audio.is_some() || item.pdf.is_some())
+            {
+                return lossy_embedding_field(
+                    source,
+                    target,
+                    "input",
+                    "Doubao multimodal embeddings only support text, image, and video inputs",
+                );
+            }
+            if embedding.user.is_some() {
+                return lossy_embedding_field(
+                    source,
+                    target,
+                    "user",
+                    "target embedding format has no user field",
+                );
+            }
+            if embedding.task.is_some() {
+                return lossy_embedding_field(
+                    source,
+                    target,
+                    "task",
+                    "target embedding format has no task field",
+                );
+            }
+        }
+        CanonicalEmbeddingInput::TokenArray(_) | CanonicalEmbeddingInput::TokenArrayArray(_) => {
+            return lossy_embedding_field(
+                source,
+                target,
+                "input",
+                "target embedding format only supports text string or multimodal inputs",
+            );
+        }
+    }
     if embedding.parameters.is_some() {
         return lossy_embedding_field(
             source,
@@ -3014,7 +3151,7 @@ fn validate_gemini_cross_format_thinking_config(
         };
         if !matches!(
             raw.trim().to_ascii_lowercase().as_str(),
-            "low" | "medium" | "high"
+            "minimal" | "low" | "medium" | "high" | "xhigh"
         ) {
             return Err(FormatError::InvalidEnumValue {
                 format: FormatId::GeminiGenerateContent.as_str().to_string(),
@@ -3122,7 +3259,14 @@ fn validate_gemini_cross_format_tool_config(
                 reason: "Gemini allowedFunctionNames must be an array of strings".to_string(),
             });
         }
-        if names.len() > 1 {
+        if names.len() > 1
+            && !matches!(
+                target,
+                FormatId::OpenAiResponses
+                    | FormatId::OpenAiResponsesCompact
+                    | FormatId::GeminiGenerateContent
+            )
+        {
             return Err(FormatError::LossyConversionBlocked {
                 source_format: FormatId::GeminiGenerateContent.as_str().to_string(),
                 target_format: target.as_str().to_string(),
@@ -7327,7 +7471,7 @@ mod tests {
     }
 
     #[test]
-    fn multimodal_embedding_conversion_is_aliyun_only() {
+    fn multimodal_embedding_conversion_is_supported_for_multimodal_targets() {
         let body = json!({
             "model": "qwen3-vl-embedding",
             "input": [
@@ -7337,10 +7481,11 @@ mod tests {
         });
         let ctx = FormatContext::default().with_mapped_model("qwen3-vl-embedding");
 
+        // OpenAI embeddings remain text-only; Jina v4, Gemini, Doubao, and Aliyun accept multimodal inputs.
         assert!(convert_request("openai:embedding", "openai:embedding", &body, &ctx).is_err());
-        assert!(convert_request("openai:embedding", "jina:embedding", &body, &ctx).is_err());
-        assert!(convert_request("openai:embedding", "gemini:embedding", &body, &ctx).is_err());
-        assert!(convert_request("openai:embedding", "doubao:embedding", &body, &ctx).is_err());
+        assert!(convert_request("openai:embedding", "jina:embedding", &body, &ctx).is_ok());
+        assert!(convert_request("openai:embedding", "gemini:embedding", &body, &ctx).is_ok());
+        assert!(convert_request("openai:embedding", "doubao:embedding", &body, &ctx).is_ok());
         assert!(convert_request(
             "openai:embedding",
             "aliyun:multimodal_embedding",

@@ -111,15 +111,23 @@ impl Drop for RealtimePoolLeaseGuard {
 pub(super) async fn plan_realtime_candidate(
     state: &AppState,
     context: &crate::handlers::proxy::websocket::ingress::WebSocketRequestContext,
-    client_model: &str,
+    target: &super::protocol::RealtimeWsTarget,
 ) -> Result<Option<PlannedRealtimeCandidate>, GatewayError> {
     let parts = realtime_planning_parts(context);
-    let body = json!({"model": client_model});
+    let body = match target.model.as_deref() {
+        Some(client_model) => json!({"model": client_model}),
+        None => json!({}),
+    };
+    let mut decision_for_plan = context.decision.clone();
+    if target.model.is_none() {
+        decision_for_plan.api_operation =
+            Some(crate::ai_serving::ApiOperation::ResourcePassthrough);
+    }
     let Some(execution) = maybe_build_stream_decision_payload(
         state,
         &parts,
         context.trace_id.as_str(),
-        &context.decision,
+        &decision_for_plan,
         &body,
         None,
     )
@@ -160,7 +168,7 @@ pub(super) async fn plan_realtime_candidate(
     if provider_id.is_empty()
         || endpoint_id.is_empty()
         || key_id.is_empty()
-        || provider_model.trim().is_empty()
+        || (target.model.is_some() && provider_model.trim().is_empty())
         || execution.upstream_url.as_deref().is_none_or(str::is_empty)
     {
         pool_lease.release().await;

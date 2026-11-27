@@ -640,6 +640,18 @@ fn attach_terminal_metadata(
             "usage_state": "unavailable",
         }),
     );
+    if terminal.disposition == LiveSessionDisposition::Completed && terminal.elapsed_ms > 0 {
+        let mut dimensions = object
+            .get("dimensions")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        dimensions.insert(
+            "audio_duration_seconds".to_string(),
+            json!((terminal.elapsed_ms as f64) / 1000.0),
+        );
+        object.insert("dimensions".to_string(), Value::Object(dimensions));
+    }
     Some(Value::Object(object))
 }
 

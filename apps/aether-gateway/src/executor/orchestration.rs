@@ -1455,13 +1455,20 @@ pub(crate) async fn maybe_execute_sync_via_local_video_decision(
     state: &AppState,
     parts: &http::request::Parts,
     body_json: &serde_json::Value,
+    body_base64: Option<&str>,
     trace_id: &str,
     decision: &GatewayControlDecision,
     plan_kind: &str,
     transfer_tracker: &ProviderTransferTracker,
 ) -> Result<LocalExecutionRequestOutcome, GatewayError> {
     let Some((attempt_source, _candidate_count)) = build_local_video_sync_attempt_source_for_kind(
-        state, parts, body_json, trace_id, decision, plan_kind,
+        state,
+        parts,
+        body_json,
+        body_base64,
+        trace_id,
+        decision,
+        plan_kind,
     )
     .await?
     else {

@@ -142,6 +142,80 @@ pub(super) fn build_openai_model_detail_response(
     .into_response()
 }
 
+fn infer_claude_model_created_at(model_id: &str) -> String {
+    // Parse trailing YYYYMMDD release suffix (e.g. claude-sonnet-4-20250514) into RFC 3339.
+    if let Some(tail) = model_id.rsplit('-').next() {
+        let bytes = tail.as_bytes();
+        if bytes.len() == 8 && bytes.iter().all(u8::is_ascii_digit) {
+            let year = &tail[0..4];
+            let month = &tail[4..6];
+            let day = &tail[6..8];
+            if ("2020"..="2035").contains(&year)
+                && ("01"..="12").contains(&month)
+                && ("01"..="31").contains(&day)
+            {
+                return format!("{year}-{month}-{day}T00:00:00Z");
+            }
+        }
+    }
+    "2026-01-01T00:00:00Z".to_string()
+}
+
+fn build_claude_model_value(row: &StoredMinimalCandidateSelectionRow) -> serde_json::Value {
+    let model_id = row.global_model_name.as_str();
+    let lower = model_id.to_ascii_lowercase();
+    let supports_adaptive_effort = aether_ai_formats::claude_model_uses_adaptive_effort(model_id);
+    let max_input_tokens: u64 = if lower.contains("1m")
+        || lower.contains("opus-5")
+        || lower.contains("sonnet-5")
+        || lower.contains("opus-4-7")
+        || lower.contains("sonnet-4-6")
+        || lower.contains("opus-4-6")
+    {
+        1_000_000
+    } else {
+        200_000
+    };
+    let max_tokens: u64 = if lower.contains("opus-5")
+        || lower.contains("sonnet-5")
+        || lower.contains("opus-4-7")
+        || lower.contains("opus-4-6")
+        || lower.contains("sonnet-4-6")
+        || lower.contains("sonnet-4")
+    {
+        64_000
+    } else if lower.contains("opus-4") {
+        32_000
+    } else {
+        8_192
+    };
+    json!({
+        "id": model_id,
+        "type": "model",
+        "display_name": model_id,
+        "created_at": infer_claude_model_created_at(model_id),
+        "max_input_tokens": max_input_tokens,
+        "max_tokens": max_tokens,
+        "capabilities": {
+            "batch": { "supported": true },
+            "citations": { "supported": true },
+            "code_execution": { "supported": true },
+            "context_management": { "supported": true },
+            "effort": { "supported": supports_adaptive_effort },
+            "image_input": { "supported": true },
+            "pdf_input": { "supported": true },
+            "structured_outputs": { "supported": true },
+            "thinking": {
+                "supported": true,
+                "types": {
+                    "adaptive": { "supported": supports_adaptive_effort },
+                    "enabled": { "supported": true }
+                }
+            }
+        }
+    })
+}
+
 pub(super) fn build_claude_models_list_response(
     rows: &[StoredMinimalCandidateSelectionRow],
     before_id: Option<&str>,
@@ -150,14 +224,7 @@ pub(super) fn build_claude_models_list_response(
 ) -> Response<Body> {
     let model_data = rows
         .iter()
-        .map(|row| {
-            json!({
-                "id": row.global_model_name,
-                "type": "model",
-                "display_name": row.global_model_name,
-                "created_at": serde_json::Value::Null,
-            })
-        })
+        .map(build_claude_model_value)
         .collect::<Vec<_>>();
 
     let mut start_idx = 0usize;
@@ -197,25 +264,86 @@ pub(super) fn build_claude_models_list_response(
 pub(super) fn build_claude_model_detail_response(
     row: &StoredMinimalCandidateSelectionRow,
 ) -> Response<Body> {
-    Json(json!({
-        "id": row.global_model_name,
-        "type": "model",
-        "display_name": row.global_model_name,
-        "created_at": serde_json::Value::Null,
-    }))
-    .into_response()
+    Json(build_claude_model_value(row)).into_response()
+}
+
+fn infer_gemini_model_limits(model_id: &str) -> (u64, u64) {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    if name.contains("embedding") {
+        if name.contains("embedding-2") {
+            return (8_192, 3_072);
+        }
+        return (2_048, 768);
+    }
+    if name.starts_with("gemini-4")
+        || name.starts_with("gemini-3")
+        || name.starts_with("gemini-2.5")
+        || name.starts_with("gemini-2-5")
+    {
+        let input = if name.contains("pro") || name.contains("hydrogen") || name.contains("neon") {
+            2_097_152
+        } else {
+            1_048_576
+        };
+        return (input, 65_536);
+    }
+    if name.starts_with("gemini-2.0") || name.starts_with("gemini-2-0") {
+        return (1_048_576, 8_192);
+    }
+    if name.starts_with("gemini-1.5") || name.starts_with("gemini-1-5") {
+        let input = if name.contains("pro") {
+            2_097_152
+        } else {
+            1_048_576
+        };
+        return (input, 8_192);
+    }
+    (1_048_576, 65_536)
+}
+
+fn infer_gemini_supported_generation_methods(model_id: &str) -> Vec<&'static str> {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    if name.contains("embedding") {
+        return vec![
+            "embedContent",
+            "batchEmbedContents",
+            "asyncBatchEmbedContent",
+        ];
+    }
+    if name.starts_with("veo-") {
+        return vec!["predictLongRunning"];
+    }
+    if name.starts_with("imagen-") {
+        return vec!["predict"];
+    }
+    let mut methods = vec![
+        "generateContent",
+        "streamGenerateContent",
+        "countTokens",
+        "batchGenerateContent",
+        "createCachedContent",
+    ];
+    if name.starts_with("gemini-2") || name.starts_with("gemini-3") || name.starts_with("gemini-4")
+    {
+        methods.push("bidiGenerateContent");
+    }
+    methods
 }
 
 fn build_gemini_model_value(row: &StoredMinimalCandidateSelectionRow) -> serde_json::Value {
+    let (input_token_limit, output_token_limit) = infer_gemini_model_limits(&row.global_model_name);
+    let supported_methods = infer_gemini_supported_generation_methods(&row.global_model_name);
     json!({
         "name": format!("models/{}", row.global_model_name),
         "baseModelId": row.global_model_name,
         "version": "001",
         "displayName": row.global_model_name,
         "description": format!("Model {}", row.global_model_name),
-        "inputTokenLimit": 128000,
-        "outputTokenLimit": 8192,
-        "supportedGenerationMethods": ["generateContent", "countTokens"],
+        "inputTokenLimit": input_token_limit,
+        "outputTokenLimit": output_token_limit,
+        "supportedGenerationMethods": supported_methods,
         "temperature": 1.0,
         "maxTemperature": 2.0,
         "topP": 0.95,
